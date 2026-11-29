@@ -18,6 +18,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -79,6 +80,9 @@ class GameOverlayService : Service() {
     private var movingNow = false
     private var lastTelemetry: Telemetry? = null
     private var lastRenderKey = ""
+
+    // Samsung GOS şu an gerçekten durdurulmuş mu (düzenli doğrulanır)?
+    private var gosActive = false
 
     // Sürükleme sırasında pencere güncellemelerini kare başına en fazla bire indirmek için.
     private var moveScheduled = false
@@ -282,11 +286,12 @@ class GameOverlayService : Service() {
             "PING   " + ping.padStart(7) + "\n" +
                 "CPU    " + cpu.padStart(7) + "\n" +
                 "PİL    " + bat.padStart(7) + "\n" +
-                "TERMAL " + thermal.padStart(7)
+                "TERMAL " + thermal.padStart(7) +
+                (if (gosActive) "\nGOS    " + "KAPALI".padStart(7) else "")
         } else {
             val hottest = if (t.cpuC > 0f) maxOf(t.cpuC, t.batC) else t.batC
             val hottestLabel = "%.0f°".format(hottest)
-            "● " + ping.padStart(5) + " " + hottestLabel.padStart(4)
+            "● " + ping.padStart(5) + " " + hottestLabel.padStart(4) + (if (gosActive) " G" else "")
         }
     }
 
@@ -389,11 +394,38 @@ class GameOverlayService : Service() {
         var currentForeground: String? = null
         var sawGame = false
         var awayPolls = 0
+        var loopCount = 0
 
         while (serviceScope.isActive) {
             val now = System.currentTimeMillis()
 
-            lastTelemetry = readTelemetry()
+            val tel = readTelemetry()
+            lastTelemetry = tel
+
+            // --- Samsung GOS durdurulduysa: ~30 sn'de bir hâlâ kapalı mı doğrula (bir izleyici servis
+            //     geri açabiliyor); cihaz "Ciddi" kısmaya girdiyse güvenlik için GOS'u geri aç. ---
+            if (SystemOptimizer.isGosPaused(this@GameOverlayService)) {
+                if (tel.thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
+                    val resumed = withContext(Dispatchers.IO) {
+                        SystemOptimizer.resumeGos(this@GameOverlayService)
+                    }
+                    if (resumed) {
+                        gosActive = false
+                        Toast.makeText(
+                            this@GameOverlayService,
+                            "Cihaz çok ısındı: Samsung GOS geri açıldı.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else if (loopCount % 20 == 0) {
+                    gosActive = withContext(Dispatchers.IO) {
+                        SystemOptimizer.ensureGosPaused(this@GameOverlayService)
+                    }
+                }
+            } else {
+                gosActive = false
+            }
+            loopCount++
             renderHud()
 
             // --- Oyun kapanınca otomatik sıfırla (Kullanım erişimi izni gerekir) ---

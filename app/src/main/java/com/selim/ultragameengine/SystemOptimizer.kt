@@ -36,7 +36,9 @@ data class GameProfile(
     val targetHz: Int = 0,
     val enableDnd: Boolean = true,
     val lowLatencyWifi: Boolean = true,
-    val cleanRam: Boolean = true
+    val cleanRam: Boolean = true,
+    // Samsung GOS'u oyun boyunca geçici durdur (yalnızca Samsung + Shizuku). Varsayılan kapalı.
+    val pauseGos: Boolean = false
 )
 
 data class ShellResult(val exitCode: Int, val output: String) {
@@ -54,6 +56,9 @@ object SystemOptimizer {
     private const val KEY_ORIG_PEAK = "orig_peak_refresh"
     private const val KEY_ORIG_MIN = "orig_min_refresh"
     private const val KEY_GAME_MODE_PKG = "game_mode_pkg"
+    // Samsung GOS (Game Optimizing Service) oyun süresince geçici durduruldu mu?
+    private const val KEY_GOS_DISABLED = "gos_disabled"
+    private const val GOS_PACKAGE = "com.samsung.android.game.gos"
     private const val OP_GET_USAGE_STATS = "android:get_usage_stats"
 
     // Çözünürlük seçenekleri (yüzde). Slider bu listenin indeksini kullanır.
@@ -226,8 +231,8 @@ object SystemOptimizer {
 
         // 4. Shizuku gerektiren adımlar
         if (!shizuku) {
-            if (profile.resolutionPercent < 100 || profile.targetHz > 0) {
-                report.add("ℹ Çözünürlük ve Hz kilidi atlandı: Shizuku bağlı değil.")
+            if (profile.resolutionPercent < 100 || profile.targetHz > 0 || profile.pauseGos) {
+                report.add("ℹ Çözünürlük, Hz kilidi ve GOS adımı atlandı: Shizuku bağlı değil.")
             }
         } else {
             // 4a. Android Game Mode (oyun desteklerse etkili)
@@ -278,6 +283,11 @@ object SystemOptimizer {
                     report.add("✗ Hz ayarı uygulanamadı: ${(peak.output + " " + min.output).trim().take(80)}")
                 }
             }
+
+            // 4d. Samsung GOS'u geçici durdur (isteğe bağlı)
+            if (profile.pauseGos) {
+                report.add(pauseGosForGame(prefs))
+            }
         }
 
         // 5. Dürüst uyarılar: performansı gerçekten düşüren durumlar
@@ -291,6 +301,63 @@ object SystemOptimizer {
         }
 
         report.joinToString("\n")
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Samsung GOS (Game Optimizing Service): geçici durdur / doğrula / geri aç
+    // ---------------------------------------------------------------------------------------
+
+    private fun isGosInstalled(): Boolean =
+        runShizuku("pm list packages $GOS_PACKAGE").output
+            .lineSequence().any { it.trim() == "package:$GOS_PACKAGE" }
+
+    // "pm list packages -d" yalnızca devre dışı bırakılmış paketleri listeler.
+    private fun isGosDisabledNow(): Boolean =
+        runShizuku("pm list packages -d $GOS_PACKAGE").output
+            .lineSequence().any { it.trim() == "package:$GOS_PACKAGE" }
+
+    // Bu uygulama GOS'u durdurdu mu (kayıtlı bayrak)? Gerçek durum için ensureGosPaused'a bak.
+    fun isGosPaused(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_GOS_DISABLED, false)
+
+    private fun pauseGosForGame(prefs: SharedPreferences): String {
+        if (!isGosInstalled()) {
+            return "ℹ Samsung GOS bu cihazda bulunamadı (Samsung değil ya da farklı sürüm); atlandı."
+        }
+        // Bayrağı değişiklikten ÖNCE yaz: uygulama bu adımda çökerse ACİL SIFIRLA yine geri açabilsin.
+        prefs.edit()
+            .putBoolean(KEY_SHIZUKU_DIRTY, true)
+            .putBoolean(KEY_GOS_DISABLED, true)
+            .apply()
+        val r = runShizuku("pm disable-user --user 0 $GOS_PACKAGE")
+        return if (r.ok && isGosDisabledNow()) {
+            "✓ Samsung GOS geçici durduruldu (oyun kapanınca geri açılır). Donanım ısı koruması sürer; HUD'dan ısıyı izle."
+        } else {
+            prefs.edit().putBoolean(KEY_GOS_DISABLED, false).apply()
+            "✗ GOS durdurulamadı: ${r.output.take(80)}"
+        }
+    }
+
+    // Kullanıcı raporlarına göre bir izleyici servis GOS'u geri açabiliyor. Durumu doğrular, gerekirse tekrar durdurur.
+    // Dönüş: GOS şu an gerçekten durdurulmuş mu?
+    fun ensureGosPaused(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_GOS_DISABLED, false)) return false
+        if (!isShizukuReady()) return false
+        if (isGosDisabledNow()) return true
+        runShizuku("pm disable-user --user 0 $GOS_PACKAGE")
+        return isGosDisabledNow()
+    }
+
+    // GOS'u geri açar. Başarılıysa (ya da zaten durdurmadıysak) true.
+    fun resumeGos(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_GOS_DISABLED, false)) return true
+        if (!isShizukuReady()) return false
+        val r = runShizuku("pm enable $GOS_PACKAGE")
+        val ok = r.ok && !isGosDisabledNow()
+        if (ok) prefs.edit().putBoolean(KEY_GOS_DISABLED, false).apply()
+        return ok
     }
 
     private fun snapshotOriginals(context: Context, prefs: SharedPreferences) {
@@ -381,10 +448,19 @@ object SystemOptimizer {
                         runShizuku("cmd game mode standard $gamePkg")
                     }
                 }
-                prefs.edit().putBoolean(KEY_SHIZUKU_DIRTY, false).apply()
+                val gosPending = prefs.getBoolean(KEY_GOS_DISABLED, false)
+                val gosRestored = resumeGos(appContext)
+                // GOS geri açılamadıysa bayrak kalsın: kullanıcı uyarılır, ACİL SIFIRLA tekrar dener.
+                prefs.edit().putBoolean(KEY_SHIZUKU_DIRTY, !gosRestored).apply()
                 lines.add("✓ Ekran çözünürlüğü, Hz ve Game Mode eski haline döndü.")
+                if (gosPending) {
+                    lines.add(
+                        if (gosRestored) "✓ Samsung GOS geri açıldı."
+                        else "✗ Samsung GOS geri açılamadı: ACİL SIFIRLA'ya tekrar bas."
+                    )
+                }
             } else if (dirty) {
-                lines.add("⚠ Ekran ayarları geri alınamadı: Shizuku'yu başlatıp ACİL SIFIRLA'ya tekrar bas.")
+                lines.add("⚠ Ekran/GOS ayarları geri alınamadı: Shizuku'yu başlatıp ACİL SIFIRLA'ya tekrar bas.")
             }
         }
 
@@ -575,6 +651,7 @@ object SystemOptimizer {
             .putBoolean("${profile.packageName}_dnd", profile.enableDnd)
             .putBoolean("${profile.packageName}_wifi", profile.lowLatencyWifi)
             .putBoolean("${profile.packageName}_ram", profile.cleanRam)
+            .putBoolean("${profile.packageName}_gos", profile.pauseGos)
             .apply()
     }
 
@@ -587,7 +664,8 @@ object SystemOptimizer {
             targetHz = prefs.getInt("${packageName}_hz_v2", 0),
             enableDnd = prefs.getBoolean("${packageName}_dnd", true),
             lowLatencyWifi = prefs.getBoolean("${packageName}_wifi", true),
-            cleanRam = prefs.getBoolean("${packageName}_ram", true)
+            cleanRam = prefs.getBoolean("${packageName}_ram", true),
+            pauseGos = prefs.getBoolean("${packageName}_gos", false)
         )
     }
 }

@@ -147,6 +147,7 @@ class MainActivity : ComponentActivity() {
         var enableDnd by remember { mutableStateOf(true) }
         var lowLatencyWifi by remember { mutableStateOf(true) }
         var cleanRam by remember { mutableStateOf(true) }
+        var pauseGos by remember { mutableStateOf(false) }
         var statusLog by remember { mutableStateOf("Motor hazır. Oyununu seç, ayarları belirle ve başlat.") }
         var showShizukuWizard by remember { mutableStateOf(false) }
 
@@ -158,6 +159,7 @@ class MainActivity : ComponentActivity() {
             enableDnd = prof.enableDnd
             lowLatencyWifi = prof.lowLatencyWifi
             cleanRam = prof.cleanRam
+            pauseGos = prof.pauseGos
         }
 
         fun applyPreset(resolution: Int, useMaxHz: Boolean) {
@@ -268,7 +270,7 @@ class MainActivity : ComponentActivity() {
                                 .border(1.dp, Red, RoundedCornerShape(12.dp))
                         ) {
                             Text(
-                                text = "Ekran çözünürlüğün/Hz ayarın değiştirilmiş kalmış olabilir. " +
+                                text = "Ekran çözünürlüğün, Hz ayarın ya da Samsung GOS servisi değiştirilmiş/durdurulmuş kalmış olabilir. " +
                                     "Shizuku'yu başlat, sonra ACİL SIFIRLA'ya bas.",
                                 color = Color.White,
                                 fontSize = 12.sp,
@@ -590,7 +592,9 @@ class MainActivity : ComponentActivity() {
                         val stepIndex = steps.indexOf(resolutionPercent).let { if (it < 0) 0 else it }
                         Text(
                             text = "Çözünürlük: %$resolutionPercent" +
-                                if (resolutionPercent < 100) " (GPU yükünü düşürür, ekran biraz yumuşar)" else " (değişmez)",
+                                if (resolutionPercent < 100) {
+                                    " → piksel yükü ≈ %${resolutionPercent * resolutionPercent / 100} (ekran biraz yumuşar)"
+                                } else " (değişmez)",
                             color = if (shizukuReady) Color.White else Color(0xFF64748B),
                             fontSize = 12.sp
                         )
@@ -633,6 +637,18 @@ class MainActivity : ComponentActivity() {
                                 fontSize = 11.sp
                             )
                         }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        SwitchRow(
+                            label = "Samsung GOS'u oyun boyunca durdur (yalnızca Samsung)",
+                            checked = pauseGos && shizukuReady,
+                            onChange = { if (shizukuReady) pauseGos = it }
+                        )
+                        Text(
+                            text = "Samsung'un oyun kısma servisini geçici kapatır; oyun kapanınca ya da cihaz 'Ciddi' ısınınca geri açılır. " +
+                                "Donanımın kendi ısı koruması yine devrede kalır; yüksek FPS'te daha çabuk ısınabilirsin, HUD'u izle.",
+                            color = Muted,
+                            fontSize = 11.sp
+                        )
                         if (!shizukuReady) {
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
@@ -715,7 +731,8 @@ class MainActivity : ComponentActivity() {
                         targetHz = targetHz,
                         enableDnd = enableDnd,
                         lowLatencyWifi = lowLatencyWifi,
-                        cleanRam = cleanRam
+                        cleanRam = cleanRam,
+                        pauseGos = pauseGos && shizukuReady
                     )
                     if (pkg.isNotEmpty()) {
                         SystemOptimizer.saveProfile(ctx, profile)
