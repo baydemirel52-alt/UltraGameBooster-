@@ -286,7 +286,16 @@ object SystemOptimizer {
 
             // 4d. Samsung GOS'u geçici durdur (isteğe bağlı)
             if (profile.pauseGos) {
-                report.add(pauseGosForGame(prefs))
+                if (hasUsageAccess(appContext)) {
+                    report.add(pauseGosForGame(prefs))
+                } else {
+                    // Oyun kapanınca geri açma yalnızca Kullanım erişimi ile izlenebilir; izin yoksa GOS
+                    // kapalı kalırdı. Bu yüzden izin olmadan durdurmuyoruz.
+                    report.add(
+                        "✗ GOS durdurulmadı: oyun kapanınca geri açabilmem için Ayarlar → Kullanım erişimi'nden " +
+                            "bu uygulamaya izin ver, sonra tekrar başlat."
+                    )
+                }
             }
         }
 

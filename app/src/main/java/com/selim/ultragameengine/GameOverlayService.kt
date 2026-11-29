@@ -83,6 +83,7 @@ class GameOverlayService : Service() {
 
     // Samsung GOS şu an gerçekten durdurulmuş mu (düzenli doğrulanır)?
     private var gosActive = false
+    private var severeWarned = false
 
     // Sürükleme sırasında pencere güncellemelerini kare başına en fazla bire indirmek için.
     private var moveScheduled = false
@@ -403,27 +404,29 @@ class GameOverlayService : Service() {
             lastTelemetry = tel
 
             // --- Samsung GOS durdurulduysa: ~30 sn'de bir hâlâ kapalı mı doğrula (bir izleyici servis
-            //     geri açabiliyor); cihaz "Ciddi" kısmaya girdiyse güvenlik için GOS'u geri aç. ---
+            //     geri açabiliyor). GOS yalnızca oyun kapanınca ya da ACİL SIFIRLA ile geri açılır;
+            //     oyunun ortasında kendiliğinden açılmaz. "Ciddi" ısınmada yalnızca bir kez uyarırız. ---
             if (SystemOptimizer.isGosPaused(this@GameOverlayService)) {
-                if (tel.thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
-                    val resumed = withContext(Dispatchers.IO) {
-                        SystemOptimizer.resumeGos(this@GameOverlayService)
-                    }
-                    if (resumed) {
-                        gosActive = false
-                        Toast.makeText(
-                            this@GameOverlayService,
-                            "Cihaz çok ısındı: Samsung GOS geri açıldı.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                } else if (loopCount % 20 == 0) {
+                if (loopCount % 20 == 0) {
                     gosActive = withContext(Dispatchers.IO) {
                         SystemOptimizer.ensureGosPaused(this@GameOverlayService)
                     }
                 }
+                if (tel.thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
+                    if (!severeWarned) {
+                        severeWarned = true
+                        Toast.makeText(
+                            this@GameOverlayService,
+                            "Cihaz çok ısındı (Ciddi). GOS kapalı; FPS çok düşerse oyuna ara ver.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    severeWarned = false
+                }
             } else {
                 gosActive = false
+                severeWarned = false
             }
             loopCount++
             renderHud()

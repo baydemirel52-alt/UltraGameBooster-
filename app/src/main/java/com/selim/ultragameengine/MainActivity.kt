@@ -644,7 +644,8 @@ class MainActivity : ComponentActivity() {
                             onChange = { if (shizukuReady) pauseGos = it }
                         )
                         Text(
-                            text = "Samsung'un oyun kısma servisini geçici kapatır; oyun kapanınca ya da cihaz 'Ciddi' ısınınca geri açılır. " +
+                            text = "Samsung'un oyun kısma servisini geçici kapatır; oyun kapanınca kendiliğinden geri açılır " +
+                                "(Kullanım erişimi izni gerekir). Oyunun ortasında kendiliğinden açılmaz. " +
                                 "Donanımın kendi ısı koruması yine devrede kalır; yüksek FPS'te daha çabuk ısınabilirsin, HUD'u izle.",
                             color = Muted,
                             fontSize = 11.sp
