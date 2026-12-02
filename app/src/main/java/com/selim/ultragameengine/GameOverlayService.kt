@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -17,8 +18,10 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -41,12 +44,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 class GameOverlayService : Service() {
 
     companion object {
         const val EXTRA_GAME_PACKAGE = "extra_game_package"
+
+        // Sabit FPS modu: ısıya göre Hz'i kademeli düşür/çıkar. Tavan Hz 0 ise cihazın en yüksek hızı.
+        const val EXTRA_STABLE_FPS = "extra_stable_fps"
+        const val EXTRA_TARGET_HZ = "extra_target_hz"
+
+        // Telemetri döngüsü 1,5 sn'dir; pahalı okumalar daha seyrek yapılır (her Shizuku okuması yeni bir işlem açar).
+        private const val SOC_READ_EVERY = 2   // ≈3 sn
+        private const val PING_EVERY = 4       // ≈6 sn
+        private const val USAGE_CHECK_EVERY = 10 // ≈15 sn
+
+        // Isı kaydı belleği bu boyutu geçerse yeni satır eklenmez (≈90 dk).
+        private const val MAX_LOG_CHARS = 400_000
 
         // Oyun ön planda görülmeden bu süre geçerse (açılamadı) ayarlar geri alınır.
         private const val GAME_NEVER_STARTED_TIMEOUT_MS = 40_000L
@@ -65,8 +83,11 @@ class GameOverlayService : Service() {
     private class Telemetry(
         val pingMs: Int,
         val cpuC: Float,
+        val gpuC: Float,
         val batC: Float,
-        val thermal: Int
+        val thermal: Int,
+        val headroom: Float,   // NaN = cihaz desteklemiyor
+        val displayHz: Float   // ekranın şu an gerçekten çalıştığı Hz; okunamazsa -1
     )
 
     private var windowManager: WindowManager? = null
@@ -84,6 +105,24 @@ class GameOverlayService : Service() {
     // Samsung GOS şu an gerçekten durdurulmuş mu (düzenli doğrulanır)?
     private var gosActive = false
     private var severeWarned = false
+
+    // Sabit FPS modu (ısı sürücüsü). null = kapalı.
+    private var governor: ThermalGovernor? = null
+    private var governorAuto = false // kullanıcı Hz'i "Otomatik" bıraktı: tavana dönünce kilit kaldırılır
+    private var verifyAtMs = 0L      // inişten sonra Hz'in gerçekten düşüp düşmediğini doğrulama zamanı
+    private var verifyHz = 0
+
+    // Pahalı okumaların son değerleri (her döngüde yeniden okunmaz).
+    private var lastPing = -1
+    private var lastSoc = SocTemps(-1f, -1f)
+    private var usageAccessCached = false
+
+    // Isı kaydı: oyun bitince İndirilenler klasörüne CSV olarak yazılır.
+    private val thermalLog = StringBuilder(
+        "sn,cpu_C,gpu_C,pil_C,termal_durum,headroom,ekran_hz,hedef_hz,ping_ms,gos_kapali\n"
+    )
+    private var sessionStartMs = 0L
+    private var logSaved = false
 
     // Sürükleme sırasında pencere güncellemelerini kare başına en fazla bire indirmek için.
     private var moveScheduled = false
@@ -107,6 +146,10 @@ class GameOverlayService : Service() {
             return START_NOT_STICKY
         }
         gamePackage = intent?.getStringExtra(EXTRA_GAME_PACKAGE).orEmpty()
+        setupGovernor(
+            enabled = intent?.getBooleanExtra(EXTRA_STABLE_FPS, false) == true,
+            ceilingHz = intent?.getIntExtra(EXTRA_TARGET_HZ, 0) ?: 0
+        )
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch { telemetryLoop() }
         return START_NOT_STICKY
@@ -281,16 +324,25 @@ class GameOverlayService : Service() {
         if (t == null) return if (expanded) "ULTRA HUD\nölçülüyor..." else "● ..."
         val ping = if (t.pingMs >= 0) "${t.pingMs}ms" else "--"
         val cpu = if (t.cpuC > 0f) "%.1f°".format(t.cpuC) else "--"
+        val gpu = if (t.gpuC > 0f) "%.1f°".format(t.gpuC) else "--"
         val bat = "%.1f°".format(t.batC)
         val thermal = SystemOptimizer.thermalLabelFor(t.thermal)
+        val hz = if (t.displayHz > 0f) "%.0f".format(t.displayHz) else "--"
+        val gov = governor
         return if (expanded) {
             "PING   " + ping.padStart(7) + "\n" +
                 "CPU    " + cpu.padStart(7) + "\n" +
+                "GPU    " + gpu.padStart(7) + "\n" +
                 "PİL    " + bat.padStart(7) + "\n" +
-                "TERMAL " + thermal.padStart(7) +
+                "TERMAL " + thermal.padStart(7) + "\n" +
+                "HZ     " + hz.padStart(7) +
+                (if (gov != null) {
+                    "\nHEDEF  " + (if (governorAuto && gov.currentHz >= gov.ceilingHz) "serbest" else "${gov.currentHz}Hz").padStart(7)
+                } else "") +
                 (if (gosActive) "\nGOS    " + "KAPALI".padStart(7) else "")
         } else {
-            val hottest = if (t.cpuC > 0f) maxOf(t.cpuC, t.batC) else t.batC
+            // Negatif (okunamadı) değerler maxOf'ta zaten elenir.
+            val hottest = maxOf(t.batC, t.cpuC, t.gpuC)
             val hottestLabel = "%.0f°".format(hottest)
             "● " + ping.padStart(5) + " " + hottestLabel.padStart(4) + (if (gosActive) " G" else "")
         }
@@ -300,7 +352,7 @@ class GameOverlayService : Service() {
     private fun renderHud(force: Boolean = false, reclamp: Boolean = false) {
         val view = hudView ?: return
         val t = lastTelemetry
-        val hot = t != null && (t.batC >= 43f || t.cpuC >= 85f || t.thermal >= 2)
+        val hot = t != null && (t.batC >= 43f || t.cpuC >= 85f || t.gpuC >= 85f || t.thermal >= 2)
         val accent = if (hot) COLOR_HOT else COLOR_OK
         val plain = buildHudText(t)
         val key = "$expanded|$hot|$plain"
@@ -381,12 +433,129 @@ class GameOverlayService : Service() {
     // ---------------------------------------------------------------------------------------
 
     // Tüm okumalar arka plan thread'inde yapılır; ana thread yalnızca metni günceller (sürükleme akıcı kalır).
-    private suspend fun readTelemetry(): Telemetry = withContext(Dispatchers.IO) {
-        val ping = measurePing()
-        val cpu = SystemOptimizer.getCpuTemperature()
+    // Ping ve CPU/GPU sıcaklığı her döngüde değil, seyrek okunur (her Shizuku okuması yeni bir işlem açar).
+    private suspend fun readTelemetry(loop: Int): Telemetry = withContext(Dispatchers.IO) {
+        if (loop % PING_EVERY == 0) lastPing = measurePing()
+        if (loop % SOC_READ_EVERY == 0) lastSoc = SystemOptimizer.getSocTemperatures()
         val bat = SystemOptimizer.getBatteryTemperature(this@GameOverlayService)
         val thermal = SystemOptimizer.getThermalStatus(this@GameOverlayService)
-        Telemetry(ping, cpu, bat, thermal)
+        val headroom = SystemOptimizer.getThermalHeadroom(this@GameOverlayService)
+        val hz = SystemOptimizer.getCurrentRefreshRate(this@GameOverlayService)
+        Telemetry(lastPing, lastSoc.cpuC, lastSoc.gpuC, bat, thermal, headroom, hz)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Sabit FPS modu: ısıya göre Hz basamağı (mantık ThermalGovernor'da)
+    // ---------------------------------------------------------------------------------------
+
+    private fun setupGovernor(enabled: Boolean, ceilingHz: Int) {
+        governor = null
+        verifyAtMs = 0L
+        if (!enabled) return
+        val levels = SystemOptimizer.getSupportedRefreshRates(this)
+        if (levels.size < 2) return
+        val g = ThermalGovernor(levels, ceilingHz)
+        if (!g.canStep) return
+        governor = g
+        governorAuto = ceilingHz <= 0
+    }
+
+    // 0 = serin, 1.0 = sistemin "ciddi kısma" eşiği. Üç kaynağın en kötüsü alınır: bazı cihazlar headroom vermez (NaN),
+    // bazıları termal durumu geç günceller.
+    private fun heatPressure(t: Telemetry): Float {
+        val fromHeadroom = if (t.headroom.isNaN()) 0f else t.headroom
+        val fromStatus = when {
+            t.thermal >= PowerManager.THERMAL_STATUS_SEVERE -> 1f
+            t.thermal == PowerManager.THERMAL_STATUS_MODERATE -> 0.9f
+            t.thermal == PowerManager.THERMAL_STATUS_LIGHT -> 0.7f
+            else -> 0f
+        }
+        // Tahmini sıcaklık eşiği (doğrulanmadı): 55 °C → 0, 80 °C → 1.0. Isı kaydındaki verilerle ayarlanabilir.
+        val soc = maxOf(t.cpuC, t.gpuC)
+        val fromTemp = if (soc > 0f) ((soc - 55f) / 25f).coerceAtLeast(0f) else 0f
+        return maxOf(fromHeadroom, fromStatus, fromTemp)
+    }
+
+    private suspend fun runGovernor(tel: Telemetry, now: Long) {
+        val g = governor ?: return
+
+        // Önceki iniş gerçekten tuttu mu? Tutmadıysa bu cihaz Hz kilidini yok sayıyor: kendini kapat, kilidi bırak.
+        if (verifyAtMs != 0L && now >= verifyAtMs) {
+            verifyAtMs = 0L
+            if (tel.displayHz > verifyHz + 3f) {
+                governor = null
+                withContext(Dispatchers.IO) { SystemOptimizer.releaseRefreshLock(this@GameOverlayService) }
+                Toast.makeText(
+                    this,
+                    "Bu cihaz Hz kilidini yok sayıyor (istenen $verifyHz Hz, gerçek ${tel.displayHz.roundToInt()} Hz). " +
+                        "Sabit FPS modu kapatıldı; oyun içi FPS ayarını düşürmeyi dene.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+        }
+
+        val prevHz = g.currentHz
+        val newHz = g.update(now, heatPressure(tel)) ?: return
+
+        // "Otomatik" seçiliyken tavana dönünce kilidi tamamen bırak (sabit 120 Hz, adaptif moddan daha çok ısıtır).
+        val backToFree = governorAuto && newHz >= g.ceilingHz
+        val ok = withContext(Dispatchers.IO) {
+            if (backToFree) {
+                SystemOptimizer.releaseRefreshLock(this@GameOverlayService)
+                true
+            } else {
+                SystemOptimizer.setRefreshLock(this@GameOverlayService, newHz)
+            }
+        }
+        if (!ok) {
+            governor = null
+            Toast.makeText(this, "Hz kilidi uygulanamadı; Sabit FPS modu kapatıldı.", Toast.LENGTH_LONG).show()
+            return
+        }
+        verifyHz = newHz
+        verifyAtMs = if (!backToFree && newHz < prevHz) now + 4_000L else 0L
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Isı kaydı (CSV): sorunun tam olarak ne zaman ve hangi sıcaklıkta başladığını görmek için
+    // ---------------------------------------------------------------------------------------
+
+    private fun appendLog(t: Telemetry, now: Long) {
+        if (sessionStartMs == 0L) sessionStartMs = now
+        if (thermalLog.length > MAX_LOG_CHARS) return
+        fun f(x: Float): String = String.format(Locale.US, "%.1f", x)
+        thermalLog
+            .append((now - sessionStartMs) / 1000).append(',')
+            .append(f(t.cpuC)).append(',')
+            .append(f(t.gpuC)).append(',')
+            .append(f(t.batC)).append(',')
+            .append(t.thermal).append(',')
+            .append(if (t.headroom.isNaN()) "NaN" else String.format(Locale.US, "%.2f", t.headroom)).append(',')
+            .append(f(t.displayHz)).append(',')
+            .append(governor?.currentHz ?: 0).append(',')
+            .append(t.pingMs).append(',')
+            .append(if (gosActive) 1 else 0).append('\n')
+    }
+
+    // Oyun bitince kaydı İndirilenler klasörüne yazar (Android 10+; izin gerekmez).
+    private fun saveThermalLog() {
+        if (logSaved) return
+        logSaved = true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (thermalLog.count { it == '\n' } < 8) return // çok kısa oturum: kaydetmeye değmez
+        try {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, "ultra_isi_kaydi_$stamp.csv")
+                put(MediaStore.Downloads.MIME_TYPE, "text/csv")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+            contentResolver.openOutputStream(uri)?.use { it.write(thermalLog.toString().toByteArray()) }
+            Toast.makeText(this, "Isı kaydı İndirilenler klasörüne kaydedildi.", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+        }
     }
 
     private suspend fun telemetryLoop() {
@@ -400,8 +569,10 @@ class GameOverlayService : Service() {
         while (serviceScope.isActive) {
             val now = System.currentTimeMillis()
 
-            val tel = readTelemetry()
+            val tel = readTelemetry(loopCount)
             lastTelemetry = tel
+            runGovernor(tel, now)
+            appendLog(tel, now)
 
             // --- Samsung GOS durdurulduysa: ~30 sn'de bir hâlâ kapalı mı doğrula (bir izleyici servis
             //     geri açabiliyor). GOS yalnızca oyun kapanınca ya da ACİL SIFIRLA ile geri açılır;
@@ -428,12 +599,15 @@ class GameOverlayService : Service() {
                 gosActive = false
                 severeWarned = false
             }
-            loopCount++
             renderHud()
 
             // --- Oyun kapanınca otomatik sıfırla (Kullanım erişimi izni gerekir) ---
-            val canTrack = gamePackage.isNotEmpty() &&
-                withContext(Dispatchers.IO) { SystemOptimizer.hasUsageAccess(this@GameOverlayService) }
+            if (loopCount % USAGE_CHECK_EVERY == 0) {
+                usageAccessCached = withContext(Dispatchers.IO) {
+                    SystemOptimizer.hasUsageAccess(this@GameOverlayService)
+                }
+            }
+            val canTrack = gamePackage.isNotEmpty() && usageAccessCached
             if (canTrack) {
                 val foreground = withContext(Dispatchers.IO) {
                     queryLatestForegroundPackage(lastQuery - 1_000L, now)
@@ -463,6 +637,7 @@ class GameOverlayService : Service() {
                 }
             }
 
+            loopCount++
             delay(1500)
         }
     }
@@ -503,6 +678,7 @@ class GameOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        saveThermalLog()
         serviceScope.cancel()
         try {
             hudView?.let { windowManager?.removeView(it) }

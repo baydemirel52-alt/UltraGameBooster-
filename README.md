@@ -20,6 +20,8 @@ GPU yükünü düşürmek (çözünürlük), ısınmayı yönetmek ve Pil Tasarr
 | Yenileme hızı kilidi (cihazın desteklediği Hz) | Evet | Cihaza/oyuna göre değişir; bazı üreticiler yok sayar. |
 | Android Game Mode (Performans) | Evet (Android 12+) | Yalnızca oyun destekliyorsa. |
 | Samsung GOS'u oyun boyunca durdur (isteğe bağlı, varsayılan kapalı) | Evet (yalnızca Samsung) | Samsung'un oyun kısma servisini geçici kapatır (`pm disable-user`). **Deneysel:** bazı kullanıcılar bir izleyici servisin GOS'u geri açtığını bildiriyor, bu yüzden uygulama durumu ~30 sn'de bir doğrular ve HUD'da gösterir. Donanımın ısı koruması devrede kalır; yüksek FPS'te daha çabuk ısınabilirsin. GOS oyun kapanınca otomatik geri açılır (Kullanım erişimi izni gerekir; izin yoksa GOS durdurulmaz). Oyunun ortasında kendiliğinden açılmaz, "Ciddi" ısınmada yalnızca uyarı verilir. Kapalı kalırsa ACİL SIFIRLA tekrar açar. |
+| Sabit FPS modu (isteğe bağlı, varsayılan kapalı) | Evet | Isı payı (`getThermalHeadroom`), Android termal durumu ve CPU/GPU sıcaklığına bakarak ekran Hz'ini kademeli düşürür (ör. 120→96→60), serinleyince 60 sn bekleyip geri çıkar; sürekli aşağı-yukarı salınımı önleyen histerezis ve bekleme vardır. Seçtiğin Hz tavan olur, 60 Hz altına inmez. Her inişten ~4 sn sonra gerçek Hz'i kontrol eder; cihaz Hz kilidini yok sayıyorsa kendini kapatır. **Deneysel:** eşikler tahminidir; ısı kaydıyla ayarlanmalıdır. |
+| Isı kaydı (CSV) | Hayır (CPU/GPU için Shizuku) | HUD servisi çalışırken sn, CPU/GPU/pil sıcaklığı, termal durum, headroom, gerçek Hz ve hedef Hz kaydeder; oyun bitince İndirilenler klasörüne `ultra_isi_kaydi_*.csv` yazar (Android 10+). FPS çökmesinin hangi sıcaklıkta başladığını görmek için. |
 | Canlı HUD: ping, CPU/pil sıcaklığı, Android termal durumu | CPU sıcaklığı için evet | Isınma kaynaklı FPS düşüşünü görmeni sağlar. |
 | Pil tasarrufu / ısınma uyarıları | Hayır | FPS düşüşünün en sık gerçek nedenleri. |
 | Oyun kapanınca ayarları otomatik sıfırlama | "Kullanım erişimi" izni | Çözünürlük/Hz/DND'nin takılı kalmasını önler. |
@@ -60,7 +62,8 @@ Anahtarı kaybetme ve kimseyle paylaşma; kaybedersen uygulamayı güncelleyemez
 ## Dosyalar
 
 - `SystemOptimizer.kt` — optimizasyon ve geri alma mantığı, Shizuku komutları, cihaz durumu
-- `GameOverlayService.kt` — canlı HUD ve oyun kapanınca otomatik sıfırlama
+- `GameOverlayService.kt` — canlı HUD, ısı kaydı, Sabit FPS modunun uygulanması ve oyun kapanınca otomatik sıfırlama
+- `ThermalGovernor.kt` — Sabit FPS modunun karar mantığı (Android'e bağımlı değil)
 - `MainActivity.kt` — arayüz
 - `MonetizationManager.kt` — reklam ve Pro satın alma
 - `EmergencyRestoreReceiver.kt` — acil sıfırlama ve açılışta geri alma

@@ -148,6 +148,7 @@ class MainActivity : ComponentActivity() {
         var lowLatencyWifi by remember { mutableStateOf(true) }
         var cleanRam by remember { mutableStateOf(true) }
         var pauseGos by remember { mutableStateOf(false) }
+        var stableFps by remember { mutableStateOf(false) }
         var statusLog by remember { mutableStateOf("Motor hazır. Oyununu seç, ayarları belirle ve başlat.") }
         var showShizukuWizard by remember { mutableStateOf(false) }
 
@@ -160,6 +161,7 @@ class MainActivity : ComponentActivity() {
             lowLatencyWifi = prof.lowLatencyWifi
             cleanRam = prof.cleanRam
             pauseGos = prof.pauseGos
+            stableFps = prof.stableFps
         }
 
         fun applyPreset(resolution: Int, useMaxHz: Boolean) {
@@ -650,6 +652,21 @@ class MainActivity : ComponentActivity() {
                             color = Muted,
                             fontSize = 11.sp
                         )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val stableAvailable = shizukuReady && hzOptions.size > 1
+                        SwitchRow(
+                            label = "Sabit FPS modu (ısınınca Hz'i kademeli düşür)",
+                            checked = stableFps && stableAvailable,
+                            onChange = { if (stableAvailable) stableFps = it }
+                        )
+                        Text(
+                            text = "Cihaz sert ısı korumasına çarpıp FPS'in aniden çökmeden önce ekran Hz'ini basamak basamak " +
+                                "düşürür, serinleyince geri çıkarır. Yukarıda seçtiğin Hz tavan olur. Cihaz Hz kilidini yok " +
+                                "sayarsa kendini kapatır. HUD'da 'HZ' satırı gerçek değeri gösterir. " +
+                                "Oyun bitince ısı kaydı İndirilenler klasörüne CSV olarak yazılır.",
+                            color = Muted,
+                            fontSize = 11.sp
+                        )
                         if (!shizukuReady) {
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
@@ -733,7 +750,8 @@ class MainActivity : ComponentActivity() {
                         enableDnd = enableDnd,
                         lowLatencyWifi = lowLatencyWifi,
                         cleanRam = cleanRam,
-                        pauseGos = pauseGos && shizukuReady
+                        pauseGos = pauseGos && shizukuReady,
+                        stableFps = stableFps && shizukuReady && hzOptions.size > 1
                     )
                     if (pkg.isNotEmpty()) {
                         SystemOptimizer.saveProfile(ctx, profile)
@@ -746,6 +764,8 @@ class MainActivity : ComponentActivity() {
                         // HUD servisi, oyun ön plana gelmeden ÖNCE başlatılır (arka plandan başlatma kısıtı yüzünden).
                         val hudIntent = Intent(ctx, GameOverlayService::class.java)
                             .putExtra(GameOverlayService.EXTRA_GAME_PACKAGE, pkg)
+                            .putExtra(GameOverlayService.EXTRA_STABLE_FPS, profile.stableFps)
+                            .putExtra(GameOverlayService.EXTRA_TARGET_HZ, profile.targetHz)
                         startForegroundService(hudIntent)
 
                         if (pkg.isNotEmpty()) {

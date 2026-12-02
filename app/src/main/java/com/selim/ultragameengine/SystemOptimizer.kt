@@ -38,12 +38,17 @@ data class GameProfile(
     val lowLatencyWifi: Boolean = true,
     val cleanRam: Boolean = true,
     // Samsung GOS'u oyun boyunca geçici durdur (yalnızca Samsung + Shizuku). Varsayılan kapalı.
-    val pauseGos: Boolean = false
+    val pauseGos: Boolean = false,
+    // Sabit FPS modu: cihaz ısındıkça ekran Hz'ini kademeli düşür, serinleyince geri çıkar (Shizuku gerekir).
+    val stableFps: Boolean = false
 )
 
 data class ShellResult(val exitCode: Int, val output: String) {
     val ok: Boolean get() = exitCode == 0
 }
+
+// İşlemci ve GPU sıcaklığı (°C). Okunamayan değer -1.
+data class SocTemps(val cpuC: Float, val gpuC: Float)
 
 object SystemOptimizer {
     private const val PREFS_NAME = "ultra_engine_prefs"
@@ -78,6 +83,7 @@ object SystemOptimizer {
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var cachedCpuZonePaths: List<String>? = null
+    private var cachedGpuZonePaths: List<String>? = null
     private var crashHandlerInstalled = false
 
     // Shizuku 13.1.5 içindeki private newProcess metoduna Reflection erişimi
@@ -231,8 +237,8 @@ object SystemOptimizer {
 
         // 4. Shizuku gerektiren adımlar
         if (!shizuku) {
-            if (profile.resolutionPercent < 100 || profile.targetHz > 0 || profile.pauseGos) {
-                report.add("ℹ Çözünürlük, Hz kilidi ve GOS adımı atlandı: Shizuku bağlı değil.")
+            if (profile.resolutionPercent < 100 || profile.targetHz > 0 || profile.pauseGos || profile.stableFps) {
+                report.add("ℹ Çözünürlük, Hz kilidi, GOS ve Sabit FPS adımları atlandı: Shizuku bağlı değil.")
             }
         } else {
             // 4a. Android Game Mode (oyun desteklerse etkili)
@@ -296,6 +302,18 @@ object SystemOptimizer {
                             "bu uygulamaya izin ver, sonra tekrar başlat."
                     )
                 }
+            }
+
+            // 4e. Sabit FPS modu: asıl çalışma oyun sırasında HUD servisinde yürür (GameOverlayService).
+            if (profile.stableFps) {
+                report.add(
+                    if (getSupportedRefreshRates(appContext).size > 1) {
+                        "✓ Sabit FPS modu açık: ısındıkça Hz kademeli düşer, serinleyince geri çıkar. " +
+                            "Cihaz Hz kilidini yok sayarsa kendini kapatır (HUD'da gerçek Hz görünür)."
+                    } else {
+                        "ℹ Sabit FPS modu atlandı: cihazın tek yenileme hızı var."
+                    }
+                )
             }
         }
 
@@ -563,9 +581,80 @@ object SystemOptimizer {
                 type.contains("little") || type == "mid"
         }
         if (cpuZones.isEmpty()) cpuZones = zones.filter { (_, type) -> type.contains("tsens") }.take(8)
+        // GPU bölgeleri: Snapdragon'da "gpuss-*", Exynos'ta "g3d".
+        val gpuZones = zones.filter { (_, type) -> type.contains("gpu") || type.contains("g3d") }
         val paths = cpuZones.map { "${it.first}/temp" }
         cachedCpuZonePaths = paths
+        cachedGpuZonePaths = gpuZones.map { "${it.first}/temp" }
         return paths
+    }
+
+    // CPU ve GPU sıcaklığını TEK kabuk çağrısıyla okur (her çağrı yeni bir işlem başlattığı için ayrı ayrı okumak
+    // daha pahalı). Shizuku yoksa ya da okunamazsa ilgili değer -1.
+    fun getSocTemperatures(): SocTemps {
+        if (!isShizukuReady()) return SocTemps(-1f, -1f)
+        return try {
+            val cpuPaths = cachedCpuZonePaths ?: resolveCpuThermalZonePaths()
+            val gpuPaths = cachedGpuZonePaths ?: emptyList()
+            if (cpuPaths.isEmpty() && gpuPaths.isEmpty()) return SocTemps(-1f, -1f)
+            val script = buildString {
+                for (p in cpuPaths) append("echo \"c \$(cat $p 2>/dev/null)\"; ")
+                for (p in gpuPaths) append("echo \"g \$(cat $p 2>/dev/null)\"; ")
+            }
+            val lines = runShizuku(script, mergeStderr = false).output.lines()
+            SocTemps(maxTempWithPrefix(lines, "c "), maxTempWithPrefix(lines, "g "))
+        } catch (_: Exception) {
+            SocTemps(-1f, -1f)
+        }
+    }
+
+    private fun maxTempWithPrefix(lines: List<String>, prefix: String): Float {
+        val maxC = lines
+            .filter { it.startsWith(prefix) }
+            .mapNotNull { it.removePrefix(prefix).trim().toFloatOrNull() }
+            .map { raw -> if (raw > 1000f) raw / 1000f else if (raw > 100f) raw / 10f else raw }
+            .filter { it in 20f..120f }
+            .maxOrNull() ?: return -1f
+        return (maxC * 10f).roundToInt() / 10f
+    }
+
+    // Android'in ısı payı tahmini (forecastSeconds sn sonrası): 1.0 = "ciddi kısma" eşiği.
+    // Cihaz/ROM desteklemiyorsa NaN döner; çağıran taraf buna hazır olmalı.
+    fun getThermalHeadroom(context: Context, forecastSeconds: Int = 10): Float {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return Float.NaN
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.getThermalHeadroom(forecastSeconds)
+        } catch (_: Exception) {
+            Float.NaN
+        }
+    }
+
+    // Ekranın şu an gerçekten çalıştığı yenileme hızı; okunamazsa -1.
+    fun getCurrentRefreshRate(context: Context): Float {
+        return try {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.getDisplay(Display.DEFAULT_DISPLAY).refreshRate
+        } catch (_: Exception) {
+            -1f
+        }
+    }
+
+    // Ekran Hz'ini sabitler (peak = min). Bayrağı değişiklikten ÖNCE yazar: uygulama çökse bile geri alınabilsin.
+    fun setRefreshLock(context: Context, hz: Int): Boolean {
+        if (hz <= 0 || !isShizukuReady()) return false
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_SHIZUKU_DIRTY, true).apply()
+        val v = "$hz.0"
+        return runShizuku("settings put system peak_refresh_rate $v && settings put system min_refresh_rate $v").ok
+    }
+
+    // Hz kilidini kaldırır: oyun başlamadan önceki peak/min değerlerine döner.
+    fun releaseRefreshLock(context: Context) {
+        if (!isShizukuReady()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        restoreRefreshKey("peak_refresh_rate", prefs.getString(KEY_ORIG_PEAK, "") ?: "")
+        restoreRefreshKey("min_refresh_rate", prefs.getString(KEY_ORIG_MIN, "") ?: "")
     }
 
     // Cihazın gerçekten desteklediği yenileme hızları (60 Hz altı elenir).
@@ -661,6 +750,7 @@ object SystemOptimizer {
             .putBoolean("${profile.packageName}_wifi", profile.lowLatencyWifi)
             .putBoolean("${profile.packageName}_ram", profile.cleanRam)
             .putBoolean("${profile.packageName}_gos", profile.pauseGos)
+            .putBoolean("${profile.packageName}_stable", profile.stableFps)
             .apply()
     }
 
@@ -674,7 +764,8 @@ object SystemOptimizer {
             enableDnd = prefs.getBoolean("${packageName}_dnd", true),
             lowLatencyWifi = prefs.getBoolean("${packageName}_wifi", true),
             cleanRam = prefs.getBoolean("${packageName}_ram", true),
-            pauseGos = prefs.getBoolean("${packageName}_gos", false)
+            pauseGos = prefs.getBoolean("${packageName}_gos", false),
+            stableFps = prefs.getBoolean("${packageName}_stable", false)
         )
     }
 }
