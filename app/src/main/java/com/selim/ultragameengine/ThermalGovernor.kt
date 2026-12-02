@@ -14,11 +14,18 @@ package com.selim.ultragameengine
  *  - arası             → bekle (histerezis: sürekli aşağı-yukarı salınımı önler)
  * Yukarı çıkıştan hemen sonra tekrar ısınılırsa bir sonraki çıkış için bekleme süresi ikiye katlanır.
  */
-class ThermalGovernor(levelsHz: List<Int>, ceilingHz: Int) {
+class ThermalGovernor(levelsHz: List<Int>, ceilingHz: Int, floorHz: Int = 0) {
 
     companion object {
         const val DOWN_AT = 0.85f
         const val UP_AT = 0.65f
+
+        // Sabit FPS modunun inebileceği en düşük Hz. Bunun altındaki basamaklar hiç kullanılmaz.
+        const val MIN_STABLE_HZ = 90
+
+        // Alt sınırın üstünde en az iki basamak varsa kademeli iniş/çıkış yapılabilir.
+        fun hasRoomToStep(levelsHz: List<Int>): Boolean =
+            levelsHz.distinct().count { it >= MIN_STABLE_HZ } > 1
 
         private const val DOWN_SPACING_MS = 15_000L
         private const val DOWN_SPACING_CRITICAL_MS = 8_000L
@@ -29,7 +36,10 @@ class ThermalGovernor(levelsHz: List<Int>, ceilingHz: Int) {
         private const val RESET_AFTER_MS = 300_000L
     }
 
-    private val levels: List<Int> = levelsHz.distinct().sorted()
+    // floorHz altındaki basamaklar elenir. Hepsi eleniyorsa (alt sınır hiçbirine uymuyorsa) elemeden vazgeçilir.
+    private val levels: List<Int> = levelsHz.distinct().sorted().let { all ->
+        all.filter { it >= floorHz }.ifEmpty { all }
+    }
 
     // Kullanıcının seçtiği tavan basamağın indeksi (0/negatif tavan = cihazın en yüksek hızı).
     private val maxIndex: Int = if (ceilingHz <= 0) {

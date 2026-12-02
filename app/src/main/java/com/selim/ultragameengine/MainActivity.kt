@@ -653,7 +653,7 @@ class MainActivity : ComponentActivity() {
                             fontSize = 11.sp
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        val stableAvailable = shizukuReady && hzOptions.size > 1
+                        val stableAvailable = shizukuReady && ThermalGovernor.hasRoomToStep(hzOptions)
                         SwitchRow(
                             label = "Sabit FPS modu (ısınınca Hz'i kademeli düşür)",
                             checked = stableFps && stableAvailable,
@@ -661,8 +661,8 @@ class MainActivity : ComponentActivity() {
                         )
                         Text(
                             text = "Cihaz sert ısı korumasına çarpıp FPS'in aniden çökmeden önce ekran Hz'ini basamak basamak " +
-                                "düşürür, serinleyince geri çıkarır. Yukarıda seçtiğin Hz tavan olur. Cihaz Hz kilidini yok " +
-                                "sayarsa kendini kapatır. HUD'da 'HZ' satırı gerçek değeri gösterir. " +
+                                "düşürür, serinleyince geri çıkarır. Yukarıda seçtiğin Hz tavan olur; ${ThermalGovernor.MIN_STABLE_HZ} Hz'in " +
+                                "altına inmez. Cihaz Hz kilidini yok sayarsa kendini kapatır. HUD'da 'HZ' satırı gerçek değeri gösterir. " +
                                 "Oyun bitince ısı kaydı İndirilenler klasörüne CSV olarak yazılır.",
                             color = Muted,
                             fontSize = 11.sp
@@ -751,7 +751,7 @@ class MainActivity : ComponentActivity() {
                         lowLatencyWifi = lowLatencyWifi,
                         cleanRam = cleanRam,
                         pauseGos = pauseGos && shizukuReady,
-                        stableFps = stableFps && shizukuReady && hzOptions.size > 1
+                        stableFps = stableFps && shizukuReady && ThermalGovernor.hasRoomToStep(hzOptions)
                     )
                     if (pkg.isNotEmpty()) {
                         SystemOptimizer.saveProfile(ctx, profile)

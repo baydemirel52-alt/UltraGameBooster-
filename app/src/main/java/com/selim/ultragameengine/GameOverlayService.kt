@@ -453,8 +453,8 @@ class GameOverlayService : Service() {
         verifyAtMs = 0L
         if (!enabled) return
         val levels = SystemOptimizer.getSupportedRefreshRates(this)
-        if (levels.size < 2) return
-        val g = ThermalGovernor(levels, ceilingHz)
+        if (!ThermalGovernor.hasRoomToStep(levels)) return
+        val g = ThermalGovernor(levels, ceilingHz, ThermalGovernor.MIN_STABLE_HZ)
         if (!g.canStep) return
         governor = g
         governorAuto = ceilingHz <= 0

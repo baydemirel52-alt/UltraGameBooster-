@@ -307,11 +307,11 @@ object SystemOptimizer {
             // 4e. Sabit FPS modu: asıl çalışma oyun sırasında HUD servisinde yürür (GameOverlayService).
             if (profile.stableFps) {
                 report.add(
-                    if (getSupportedRefreshRates(appContext).size > 1) {
-                        "✓ Sabit FPS modu açık: ısındıkça Hz kademeli düşer, serinleyince geri çıkar. " +
-                            "Cihaz Hz kilidini yok sayarsa kendini kapatır (HUD'da gerçek Hz görünür)."
+                    if (ThermalGovernor.hasRoomToStep(getSupportedRefreshRates(appContext))) {
+                        "✓ Sabit FPS modu açık: ısındıkça Hz kademeli düşer (${ThermalGovernor.MIN_STABLE_HZ} Hz'in altına inmez), " +
+                            "serinleyince geri çıkar. Cihaz Hz kilidini yok sayarsa kendini kapatır (HUD'da gerçek Hz görünür)."
                     } else {
-                        "ℹ Sabit FPS modu atlandı: cihazın tek yenileme hızı var."
+                        "ℹ Sabit FPS modu atlandı: ${ThermalGovernor.MIN_STABLE_HZ} Hz ve üzerinde ikinci bir yenileme hızı yok."
                     }
                 )
             }
