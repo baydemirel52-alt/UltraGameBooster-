@@ -13,17 +13,22 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -47,6 +53,15 @@ class GameOverlayService : Service() {
         const val EXTRA_ENABLE_CROSSHAIR = "extra_enable_crosshair"
         const val EXTRA_CROSSHAIR_STYLE = "extra_crosshair_style"
         const val EXTRA_FIXED_PERF_ACTIVE = "extra_fixed_perf_active"
+
+        // Oyun içi geçici sistem pencereleri (yanlışlıkla çıkış sayılmaz)
+        private val TRANSIENT_SYSTEM_PKGS = setOf(
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.google.android.gms",
+            "com.google.android.play.games",
+            "com.samsung.android.game.gametools"
+        )
     }
 
     private var windowManager: WindowManager? = null
@@ -63,20 +78,25 @@ class GameOverlayService : Service() {
     private var autoRestoreOnExit: Boolean = false
     private var fixedPerfActive: Boolean = false
     private var thermalProtectionTriggered: Boolean = false
-    private var detailedMode: Boolean = true
 
+    // Varsayılan: Perf Z tarzı minimalist küçük mod (dokununca detay açılır)
+    private var detailedMode: Boolean = false
+
+    // Son ölçülen değerler (dokununca 2 saniye beklemeden anında çizim için)
     private val recentPings = ArrayDeque<Int>(5)
     private var lastPingMs: Int = -1
     private var lastJitterMs: Int = 0
-    private var pingFailCount: Int = 0
-    private var pingTotalCount: Int = 0
+    private var lastFps: FpsSample? = null
+    private var lastCpuC: Float = -1f
+    private var lastBattery: BatteryPowerInfo = BatteryPowerInfo(0f, null, -1)
+    private var lastRam: RamInfo = RamInfo(0L, 0L)
+    private var lastThermal: ThermalSnapshot = ThermalSnapshot(0, "SERİN", null)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        // Android 8+ kuralı: startForegroundService sonrası derhal startForeground çağrılmalı
         startForegroundWithEmergencyAction()
 
         if (!Settings.canDrawOverlays(this)) {
@@ -84,7 +104,7 @@ class GameOverlayService : Service() {
             return
         }
 
-        createDraggableTelemetryHud()
+        createPerfZMinimalHud()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -98,6 +118,9 @@ class GameOverlayService : Service() {
             autoRestoreOnExit = intent.getBooleanExtra(EXTRA_AUTO_RESTORE, false)
             fixedPerfActive = intent.getBooleanExtra(EXTRA_FIXED_PERF_ACTIVE, false)
             thermalProtectionTriggered = false
+            detailedMode = false
+            lastFps = null
+            lastCpuC = -1f
 
             val lowLatencyWifi = intent.getBooleanExtra(EXTRA_LOW_LATENCY_WIFI, true)
             updateWifiLock(lowLatencyWifi)
@@ -108,7 +131,7 @@ class GameOverlayService : Service() {
         }
 
         if (hudLayout == null) {
-            createDraggableTelemetryHud()
+            createPerfZMinimalHud()
         }
 
         startTelemetryLoop()
@@ -135,7 +158,7 @@ class GameOverlayService : Service() {
 
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("Ultra Game Engine Aktif")
-            .setContentText("HUD çalışıyor (Dokun: Mini/Detaylı). Çıkışta sıfırlayabilirsiniz.")
+            .setContentText("Perf HUD çalışıyor (Dokun: Detay aç/kapat).")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .addAction(
                 Notification.Action.Builder(
@@ -215,8 +238,10 @@ class GameOverlayService : Service() {
         crosshairView = null
     }
 
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).roundToInt()
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun createDraggableTelemetryHud() {
+    private fun createPerfZMinimalHud() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -227,27 +252,31 @@ class GameOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 28
-            y = 90
+            x = dp(12f)
+            y = dp(38f)
         }
 
         val bg = GradientDrawable().apply {
-            setColor(Color.parseColor("#D40A0E17"))
-            cornerRadius = 22f
-            setStroke(2, Color.parseColor("#00E5FF"))
+            setColor(Color.parseColor("#A8080C14"))
+            cornerRadius = dp(12f).toFloat()
+            setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#5500E5FF"))
         }
         hudBg = bg
 
         hudLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 12, 24, 12)
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
             background = bg
         }
 
         telemetryText = TextView(this).apply {
-            text = "ULTRA HUD | Ölçülüyor..."
-            setTextColor(Color.parseColor("#00E5FF"))
-            textSize = 11.5f
+            text = "•••"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 11f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            setLineSpacing(dp(2f).toFloat(), 1f)
+            includeFontPadding = false
         }
         hudLayout?.addView(telemetryText)
 
@@ -282,8 +311,9 @@ class GameOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     val moved = abs(event.rawX - initialTouchX) + abs(event.rawY - initialTouchY)
-                    if (moved < 18f && System.currentTimeMillis() - downTime < 260L) {
+                    if (moved < dp(8f) && System.currentTimeMillis() - downTime < 280L) {
                         detailedMode = !detailedMode
+                        renderHud()
                     }
                     true
                 }
@@ -305,37 +335,38 @@ class GameOverlayService : Service() {
             var tick = 0
             var gameSeenInForeground = false
             var outsideGameStreak = 0
-            var lastFps: FpsSample? = null
-            var lastCpuC = -1f
 
             while (isActive) {
                 val shizukuOn = SystemOptimizer.isShizukuReady()
 
-                // Ping + Jitter her 2 döngüde bir (~4 sn) ölçülür: radyo/pil dostu
+                // Ping + Jitter her ~4 saniyede bir ölçülür
                 if (tick % 2 == 0) {
                     updatePingStats()
                 }
 
-                // Shizuku canlı FPS & CPU sıcaklığı
+                // Shizuku açıkken tek sorguda ön plan paketi al (hem FPS hem otomatik çıkış için)
+                var fgPkg: String? = null
                 if (shizukuOn) {
+                    fgPkg = withContext(Dispatchers.IO) { SystemOptimizer.getForegroundPackage() }
                     lastFps = withContext(Dispatchers.IO) {
-                        SystemOptimizer.readRealFpsSample(targetPkg.ifEmpty { null })
+                        SystemOptimizer.readRealFpsSample(
+                            preferredPkg = targetPkg.ifEmpty { null },
+                            knownForegroundPkg = fgPkg
+                        )
                     }
-                    lastCpuC = withContext(Dispatchers.IO) {
-                        SystemOptimizer.getCpuTemperature()
-                    }
+                    lastCpuC = withContext(Dispatchers.IO) { SystemOptimizer.getCpuTemperature() }
                 } else {
                     lastFps = null
                     lastCpuC = -1f
                 }
 
-                // Standart canlı telemetri: Pil, Watt, RAM, Termal Darboğaz
-                val battery = SystemOptimizer.getBatteryPowerInfo(this@GameOverlayService)
-                val ram = SystemOptimizer.getRamInfo(this@GameOverlayService)
-                val thermal = SystemOptimizer.getThermalSnapshot(this@GameOverlayService)
+                // Standart canlı telemetri: Pil, Watt, RAM, Termal
+                lastBattery = SystemOptimizer.getBatteryPowerInfo(this@GameOverlayService)
+                lastRam = SystemOptimizer.getRamInfo(this@GameOverlayService)
+                lastThermal = SystemOptimizer.getThermalSnapshot(this@GameOverlayService)
 
                 // Termal Otomatik Koruma Sigortası
-                val isOverheating = battery.tempC >= 44.0f || lastCpuC >= 88.0f || thermal.statusCode >= 3
+                val isOverheating = lastBattery.tempC >= 44.0f || lastCpuC >= 88.0f || lastThermal.statusCode >= 3
                 if (isOverheating && fixedPerfActive && !thermalProtectionTriggered) {
                     thermalProtectionTriggered = true
                     withContext(Dispatchers.IO) {
@@ -343,65 +374,24 @@ class GameOverlayService : Service() {
                     }
                 }
 
-                // HUD metnini güncelle
-                val pingLabel = if (lastPingMs >= 0) "${lastPingMs}ms ±${lastJitterMs}" else "AĞ --"
-                val fpsLabel = when {
-                    lastFps != null -> if (detailedMode) {
-                        "${lastFps.avgFps} FPS (1% ${lastFps.low1PercentFps})"
-                    } else {
-                        "${lastFps.avgFps} FPS"
-                    }
-                    shizukuOn -> "FPS --"
-                    else -> null
-                }
+                renderHud()
 
-                val wattText = battery.watts?.let { " ${it}W" } ?: ""
-                val ramGb = String.format(java.util.Locale.US, "%.1fG", ram.availMb / 1024f)
-                val headroomText = thermal.headroomPercent?.let { " %$it" } ?: ""
-
-                val hudText = if (detailedMode) {
-                    val line1Parts = buildList {
-                        fpsLabel?.let { add(it) }
-                        add(pingLabel)
-                        add("RAM $ramGb")
-                    }
-                    val line2Parts = buildList {
-                        if (lastCpuC > 0f) add("CPU ${lastCpuC}°")
-                        add("PİL ${battery.tempC}°$wattText")
-                        add(if (thermalProtectionTriggered) "TERMAL KORUMA" else "${thermal.statusLabel}$headroomText")
-                    }
-                    line1Parts.joinToString(" | ") + "\n" + line2Parts.joinToString(" | ")
-                } else {
-                    val miniParts = buildList {
-                        fpsLabel?.let { add(it) }
-                        add(if (lastPingMs >= 0) "${lastPingMs}ms" else "--")
-                        if (lastCpuC > 0f) add("C ${lastCpuC.roundToInt()}°")
-                        add("P ${battery.tempC}°")
-                    }
-                    miniParts.joinToString(" | ")
-                }
-
-                telemetryText?.text = hudText
-                val accentColor = when {
-                    isOverheating -> Color.parseColor("#FF5252")
-                    thermal.statusCode == 2 || battery.tempC >= 41.5f -> Color.parseColor("#FFB300")
-                    else -> Color.parseColor("#00E5FF")
-                }
-                telemetryText?.setTextColor(accentColor)
-                hudBg?.setStroke(2, accentColor)
-
-                // Oyundan Çıkınca Otomatik Sıfırlama (Her ~6 sn kontrol)
-                if (autoRestoreOnExit && shizukuOn && targetPkg.isNotEmpty() && tick % 3 == 2) {
-                    val fgPkg = withContext(Dispatchers.IO) { SystemOptimizer.getForegroundPackage() }
+                // Oyundan Çıkınca Otomatik Sıfırlama (~4-5 saniye içinde tetiklenir)
+                if (autoRestoreOnExit && shizukuOn && targetPkg.isNotEmpty() && fgPkg != null) {
                     if (fgPkg == targetPkg) {
                         gameSeenInForeground = true
                         outsideGameStreak = 0
-                    } else if (gameSeenInForeground && fgPkg != null && fgPkg != packageName) {
+                    } else if (gameSeenInForeground && fgPkg !in TRANSIENT_SYSTEM_PKGS) {
                         outsideGameStreak++
                         if (outsideGameStreak >= 2) {
                             withContext(Dispatchers.IO) {
                                 SystemOptimizer.restoreOriginalSystemSettingsSync(this@GameOverlayService)
                             }
+                            Toast.makeText(
+                                applicationContext,
+                                "Oyundan çıkıldı, tüm ayarlar otomatik sıfırlandı.",
+                                Toast.LENGTH_LONG
+                            ).show()
                             stopSelf()
                             break
                         }
@@ -414,8 +404,137 @@ class GameOverlayService : Service() {
         }
     }
 
+    private fun renderHud() {
+        val tv = telemetryText ?: return
+
+        val colorMuted = Color.parseColor("#94A3B8")
+        val colorDot = Color.parseColor("#475569")
+        val colorWhite = Color.parseColor("#F1F5F9")
+        val colorCyan = Color.parseColor("#00E5FF")
+        val colorGreen = Color.parseColor("#00E676")
+        val colorAmber = Color.parseColor("#FFB300")
+        val colorRed = Color.parseColor("#FF5252")
+
+        val isHot = lastBattery.tempC >= 44.0f || lastCpuC >= 88.0f || lastThermal.statusCode >= 3
+        val isWarm = !isHot && (lastBattery.tempC >= 41.0f || lastCpuC >= 80.0f || lastThermal.statusCode == 2)
+
+        val tempColor = when {
+            isHot -> colorRed
+            isWarm -> colorAmber
+            else -> colorWhite
+        }
+
+        val borderColor = when {
+            isHot -> Color.parseColor("#CCFF5252")
+            isWarm -> Color.parseColor("#88FFB300")
+            else -> Color.parseColor("#4800E5FF")
+        }
+
+        val strokePx = dp(1f).coerceAtLeast(1)
+        hudBg?.setStroke(strokePx, borderColor)
+
+        val sb = SpannableStringBuilder()
+        val fps = lastFps
+        val tempStr = String.format(Locale.US, "%.1f°", lastBattery.tempC)
+
+        if (!detailedMode) {
+            // PERF Z MİNİMALİST MOD: Sadece FPS ve Sıcaklık
+            hudLayout?.setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
+            tv.textSize = 11f
+
+            if (fps != null) {
+                val fpsColor = when {
+                    fps.avgFps >= 50 -> colorGreen
+                    fps.avgFps >= 30 -> colorAmber
+                    else -> colorRed
+                }
+                sb.appendColored("${fps.avgFps}", fpsColor)
+                sb.appendColored(" FPS", colorMuted)
+                sb.appendColored("  •  ", colorDot)
+                sb.appendColored(tempStr, tempColor)
+            } else if (lastCpuC > 0f) {
+                sb.appendColored("CPU ", colorMuted)
+                sb.appendColored("${lastCpuC.roundToInt()}°", if (lastCpuC >= 85f) colorRed else colorCyan)
+                sb.appendColored("  •  ", colorDot)
+                sb.appendColored(tempStr, tempColor)
+            } else {
+                sb.appendColored(tempStr, tempColor)
+            }
+        } else {
+            // DOKUNUNCA AÇILAN KOMPAKT DETAY KARTI (2 ince satır, görüntüyü bozmaz)
+            hudLayout?.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            tv.textSize = 10.5f
+
+            // Satır 1: FPS (varsa) + Ping/Jitter + RAM
+            var row1HasContent = false
+            if (fps != null) {
+                val fpsColor = when {
+                    fps.avgFps >= 50 -> colorGreen
+                    fps.avgFps >= 30 -> colorAmber
+                    else -> colorRed
+                }
+                sb.appendColored("${fps.avgFps}", fpsColor)
+                sb.appendColored(" FPS", colorMuted)
+                sb.appendColored(" (1% ${fps.low1PercentFps})", colorMuted)
+                row1HasContent = true
+            }
+
+            if (lastPingMs >= 0) {
+                if (row1HasContent) sb.appendColored("  •  ", colorDot)
+                val pingColor = when {
+                    lastPingMs <= 55 -> colorCyan
+                    lastPingMs <= 100 -> colorAmber
+                    else -> colorRed
+                }
+                sb.appendColored("${lastPingMs}ms", pingColor)
+                sb.appendColored(" ±$lastJitterMs", colorMuted)
+                row1HasContent = true
+            }
+
+            val ramGb = String.format(Locale.US, "%.1fG", lastRam.availMb / 1024f)
+            if (row1HasContent) sb.appendColored("  •  ", colorDot)
+            sb.appendColored("RAM ", colorMuted)
+            sb.appendColored(ramGb, colorWhite)
+
+            // Satır 2: CPU + Pil + Güç (W) + Termal Koruma
+            sb.append("\n")
+            var row2HasContent = false
+            if (lastCpuC > 0f) {
+                sb.appendColored("CPU ", colorMuted)
+                sb.appendColored("${lastCpuC.roundToInt()}°", if (lastCpuC >= 85f) colorRed else colorCyan)
+                row2HasContent = true
+            }
+
+            if (row2HasContent) sb.appendColored("  •  ", colorDot)
+            sb.appendColored("PİL ", colorMuted)
+            sb.appendColored(tempStr, tempColor)
+
+            lastBattery.watts?.let { w ->
+                sb.appendColored("  •  ", colorDot)
+                sb.appendColored("${w}W", colorWhite)
+            }
+
+            if (thermalProtectionTriggered) {
+                sb.appendColored("  •  ", colorDot)
+                sb.appendColored("KORUMA", colorRed)
+            } else {
+                lastThermal.headroomPercent?.let { pct ->
+                    sb.appendColored("  •  ", colorDot)
+                    sb.appendColored("YÜK %$pct", if (pct >= 90) colorRed else colorMuted)
+                }
+            }
+        }
+
+        tv.text = sb
+    }
+
+    private fun SpannableStringBuilder.appendColored(text: String, colorInt: Int) {
+        val start = length
+        append(text)
+        setSpan(ForegroundColorSpan(colorInt), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
     private suspend fun updatePingStats() = withContext(Dispatchers.IO) {
-        pingTotalCount++
         val ms = try {
             val start = System.nanoTime()
             Socket().use { socket ->
@@ -438,7 +557,6 @@ class GameOverlayService : Service() {
                 lastJitterMs = diffSum / (recentPings.size - 1)
             }
         } else {
-            pingFailCount++
             lastPingMs = -1
         }
     }
@@ -487,19 +605,16 @@ class GameOverlayService : Service() {
 
             when (style) {
                 1 -> {
-                    // Sadece Nokta
                     canvas.drawCircle(cx, cy, 5.2f, dotOutlinePaint)
                     canvas.drawCircle(cx, cy, 3.2f, dotFillPaint)
                 }
                 2 -> {
-                    // Halka + Nokta
                     canvas.drawCircle(cx, cy, 13f, outlinePaint)
                     canvas.drawCircle(cx, cy, 13f, corePaint)
                     canvas.drawCircle(cx, cy, 3.8f, dotOutlinePaint)
                     canvas.drawCircle(cx, cy, 2.2f, dotFillPaint)
                 }
                 else -> {
-                    // Klasik Artı Nişangah
                     drawCross(canvas, cx, cy, gap, arm, outlinePaint)
                     drawCross(canvas, cx, cy, gap, arm, corePaint)
                     canvas.drawCircle(cx, cy, 2.2f, dotFillPaint)
