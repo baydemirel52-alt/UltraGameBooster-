@@ -5,11 +5,11 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="com.android.vending.BILLING" />
@@ -51,16 +51,22 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Real-time hardware telemetry HUD overlay for gaming performance monitoring." />
+                android:value="Real-time hardware telemetry HUD overlay and crosshair for gaming performance monitoring." />
         </service>
 
+        <!-- Sadece uygulama içi bildirim aksiyonundan tetiklenir (dış uygulamalar kapatamaz) -->
         <receiver
             android:name=".EmergencyRestoreReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <!-- Cihaz yeniden başlayınca takılı kalan DND/bayrak durumunu temizler -->
+        <receiver
+            android:name=".BootCleanupReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="com.selim.ultragameengine.ACTION_EMERGENCY_RESET" />
             </intent-filter>
         </receiver>
 
