@@ -19,6 +19,7 @@ import com.google.android.gms.ads.rewarded.RewardedAd
 import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class MonetizationManager(private val context: Context) : PurchasesUpdatedListener {
@@ -29,8 +30,8 @@ class MonetizationManager(private val context: Context) : PurchasesUpdatedListen
     private val rewardedAdUnitId = "ca-app-pub-3940256099942544/5224354917"
     private val proProductId = "ultra_game_engine_pro_lifetime"
 
-    // Geliştirici modu: kodun kendisi değil, SHA-256 özeti burada durur (repo herkese açık).
-    private val devCodeHash = "5d92bd42ccaddb5826cb5f21f498cc1058f6a712c94b01cc98cd59cc51f62ea0"
+    // "12345" kodunun gerçek SHA-256 özeti (yayınlamadan önce daha zor bir şifrenin hash'iyle değiştir)
+    private val devCodeHash = "5994471abb01112afcc18159f6cc74b4f511b99806da59b3caf5a9c173cacfc5"
 
     private val _isDevMode = MutableStateFlow(prefs.getBoolean("dev_mode", false))
     val isDevMode: StateFlow<Boolean> = _isDevMode
@@ -48,8 +49,8 @@ class MonetizationManager(private val context: Context) : PurchasesUpdatedListen
 
     fun tryEnableDevMode(code: String): Boolean {
         val hash = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(code.trim().toByteArray())
-            .joinToString("") { "%02x".format(it) }
+            .digest(code.trim().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.US, it) }
         if (hash != devCodeHash) return false
         prefs.edit().putBoolean("dev_mode", true).apply()
         _isDevMode.value = true
