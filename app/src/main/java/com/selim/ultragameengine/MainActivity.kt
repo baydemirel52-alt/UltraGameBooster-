@@ -150,6 +150,7 @@ class MainActivity : ComponentActivity() {
         val isProUnlocked by monetizationManager.isProUnlocked.collectAsState()
         val isDevMode by monetizationManager.isDevMode.collectAsState()
         val shizukuReady by shizukuReadyFlow.collectAsState()
+        val isSamsung = remember { SystemOptimizer.isSamsungDevice() }
 
         var showDevDialog by remember { mutableStateOf(false) }
         var devCodeInput by remember { mutableStateOf("") }
@@ -168,6 +169,7 @@ class MainActivity : ComponentActivity() {
         var cleanBackgroundApps by remember { mutableStateOf(true) }
         var disableBlurAndHeadsUp by remember { mutableStateOf(true) }
         var enableFastDns by remember { mutableStateOf(false) }
+        var disableSamsungGos by remember { mutableStateOf(false) }
         var autoRestoreOnExit by remember { mutableStateOf(true) }
         var enableCrosshair by remember { mutableStateOf(false) }
         var crosshairStyle by remember { mutableIntStateOf(0) }
@@ -190,6 +192,7 @@ class MainActivity : ComponentActivity() {
             cleanBackgroundApps = prof.cleanBackgroundApps
             disableBlurAndHeadsUp = prof.disableBlurAndHeadsUp
             enableFastDns = prof.enableFastDns
+            disableSamsungGos = prof.disableSamsungGos
             autoRestoreOnExit = prof.autoRestoreOnExit
             enableCrosshair = prof.enableCrosshair
             crosshairStyle = prof.crosshairStyle
@@ -260,7 +263,7 @@ class MainActivity : ComponentActivity() {
                             val msg = SystemOptimizer.restoreOriginalSystemSettings(this@MainActivity)
                             statusLog = msg
                             isBusy = false
-                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
@@ -330,7 +333,7 @@ class MainActivity : ComponentActivity() {
 
                             if (showShizukuWizard) {
                                 Text(
-                                    text = "Gerçek FPS sayacı, oyun bazlı çözünürlük, CPU sıcaklığı ve arka plan temizliği için Rootsuz ADB gerekir:\n" +
+                                    text = "Gerçek FPS sayacı, oyun bazlı çözünürlük, CPU sıcaklığı, arka plan temizliği ve GOS kontrolü için Rootsuz ADB gerekir:\n" +
                                         "1. Shizuku uygulamasını indirip açın.\n" +
                                         "2. Geliştirici Seçenekleri -> Kablosuz Hata Ayıklama ile Shizuku'yu başlatın.\n" +
                                         "3. 'Yetki Bağla' butonuna basın.",
@@ -663,6 +666,21 @@ class MainActivity : ComponentActivity() {
                                 onCheckedChange = { enableFastDns = it }
                             )
 
+                            if (isSamsung) {
+                                SettingSwitchRow(
+                                    label = "Samsung GOS Kapat (Game Booster Korunur)",
+                                    checked = disableSamsungGos,
+                                    onCheckedChange = { disableSamsungGos = it }
+                                )
+                                if (disableSamsungGos) {
+                                    Text(
+                                        text = "Sadece GOS/SmartFPS kapatılır (Bypass Charging çalışır). Donanım termal limiti (SSRM) root olmadan kapanmaz. Acil Sıfırla ile geri açılır.",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 10.5.sp
+                                    )
+                                }
+                            }
+
                             SettingSwitchRow(
                                 label = "Oyundan Çıkınca Otomatik Sıfırla",
                                 checked = autoRestoreOnExit,
@@ -727,7 +745,6 @@ class MainActivity : ComponentActivity() {
                         return@Button
                     }
 
-                    // Shizuku bağlı değilken boşuna PRO/reklam kilidine sokma
                     val needsProHardware = shizukuReady && (resolutionScale < 0.99f || fixedPerformanceMode)
                     if (needsProHardware && !monetizationManager.checkAccessStatus()) {
                         Toast.makeText(this@MainActivity, "Donanım ölçekleme/performans için yukarıdan 1 kısa reklam izleyin veya Pro'ya geçin!", Toast.LENGTH_LONG).show()
@@ -745,6 +762,7 @@ class MainActivity : ComponentActivity() {
                         cleanBackgroundApps = cleanBackgroundApps,
                         disableBlurAndHeadsUp = disableBlurAndHeadsUp,
                         enableFastDns = enableFastDns,
+                        disableSamsungGos = if (isSamsung) disableSamsungGos else false,
                         autoRestoreOnExit = autoRestoreOnExit,
                         enableCrosshair = enableCrosshair,
                         crosshairStyle = crosshairStyle
