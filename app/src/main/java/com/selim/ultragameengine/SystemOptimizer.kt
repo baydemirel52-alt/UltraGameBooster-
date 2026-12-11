@@ -111,6 +111,7 @@ object SystemOptimizer {
     )
 
     private val SAFE_PKG_REGEX = Regex("^[a-zA-Z0-9._]+$")
+    private val USER_PKG_REGEX = Regex("\\bu\\d+\\s+([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)/")
     private val RESUMED_PKG_REGEX = Regex("([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)/")
     private val THERMAL_SERVICE_CPU_REGEX = Regex("Temperature\\{mValue=([0-9.]+),\\s*mType=0\\b")
 
@@ -167,8 +168,8 @@ object SystemOptimizer {
 
     /**
      * Shizuku 13.1.5 uyumlu komut çalıştırıcı.
-     * NOT: ShizukuRemoteProcess.exitValue() IllegalArgumentException fırlattığı için
-     * Java'nın 2 parametreli waitFor(timeout, unit) metodu KESİNLİKLE çağrılmaz.
+     * ShizukuRemoteProcess.exitValue() IllegalArgumentException fırlattığı için
+     * Java'nın 2 parametreli waitFor(timeout, unit) metodu çağrılmaz.
      */
     fun runShizukuExec(cmd: String, timeoutMs: Long = 4000L): CmdResult {
         if (!isShizukuReady()) return CmdResult(-1, "Shizuku bağlı değil")
@@ -336,7 +337,6 @@ object SystemOptimizer {
 
         // 2. SHIZUKU ULTRA MOD
         if (isShizukuReady()) {
-            // Önce Shizuku kabuk bağlantısını gerçekten test et
             val probe = runShizukuExec("id -u", timeoutMs = 2500L)
             if (!probe.ok || probe.output.isEmpty()) {
                 logs.add("HATA: Shizuku kabuğu yanıt vermedi (${probe.output.take(80)}). Shizuku'yu yeniden başlatın.")
@@ -368,7 +368,6 @@ object SystemOptimizer {
             val useScale = profile.resolutionScale < 0.99f
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && safePkg.isNotEmpty()) {
-                // Android 14+: Custom Game Mode (--mode yazmadan doğrudan --downscale / --fps)
                 val setCmd = buildString {
                     append("cmd game set")
                     if (useScale) append(" --downscale $scaleStr")
@@ -519,7 +518,7 @@ object SystemOptimizer {
 
                     when {
                         disabledNow.isNotEmpty() -> {
-                            logs.add("Samsung GOS: ${disabledNow.size} paket kapatıldı (Game Booster korundu, Acil Sıfırla ile geri açılır).")
+                            logs.add("Samsung GOS: ${disabledNow.size} paket kapatıldı (Game Booster korundu, çıkışta/sıfırlamada geri açılır).")
                         }
                         blockedNow.isNotEmpty() -> {
                             logs.add("Samsung GOS: One UI paket kapatmayı engelledi; otomatik termal kısıcı (0) " + (if (tempRes.ok) "uygulandı." else "de engellendi."))
@@ -841,13 +840,41 @@ object SystemOptimizer {
         return paths
     }
 
+    /**
+     * Samsung One UI & Android 11-16 uyumlu ön plan paket tespiti.
+     * "mResumedActivity: null" satırlarını atlar, önce topResumedActivity sonra dumpsys window mFocusedApp okur.
+     */
     fun getForegroundPackage(): String? {
         if (!isShizukuReady()) return null
-        val out = runShizukuCommand(
-            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n 1",
+
+        val actOut = runShizukuCommand(
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | grep -v 'null'",
             timeoutMs = 2000L
         )
-        return RESUMED_PKG_REGEX.find(out)?.groupValues?.getOrNull(1)
+        extractPackageFromLines(actOut, priorityKeyword = "topResumedActivity")?.let { return it }
+
+        val winOut = runShizukuCommand(
+            "dumpsys window displays | grep -E 'mFocusedApp|mCurrentFocus' | grep -v 'null'",
+            timeoutMs = 2000L
+        )
+        return extractPackageFromLines(winOut, priorityKeyword = "mFocusedApp")
+    }
+
+    private fun extractPackageFromLines(raw: String, priorityKeyword: String): String? {
+        if (raw.isEmpty()) return null
+        val lines = raw.lines().filter { it.isNotBlank() }
+
+        val prioritized = lines.filter { it.contains(priorityKeyword) } +
+            lines.filterNot { it.contains(priorityKeyword) }
+
+        for (line in prioritized) {
+            val pkg = USER_PKG_REGEX.find(line)?.groupValues?.getOrNull(1)
+                ?: RESUMED_PKG_REGEX.find(line)?.groupValues?.getOrNull(1)
+            if (!pkg.isNullOrBlank() && SAFE_PKG_REGEX.matches(pkg)) {
+                return pkg
+            }
+        }
+        return null
     }
 
     fun resetFpsMonitor() {
@@ -859,13 +886,16 @@ object SystemOptimizer {
 
     /**
      * SurfaceFlinger kare zaman damgalarından gerçek FPS ve %1 Low ölçümü.
-     * Okuyamazsa sahte sayı üretmez, null döner.
+     * Birden fazla SurfaceView/BLAST katmanı varsa gerçekten kare çizen katmanı seçer; okuyamazsa null döner.
      */
-    fun readRealFpsSample(preferredPkg: String?): FpsSample? {
+    fun readRealFpsSample(preferredPkg: String?, knownForegroundPkg: String? = null): FpsSample? {
         if (!isShizukuReady()) return null
-        val fgPkg = getForegroundPackage()
+        val fgPkg = knownForegroundPkg ?: getForegroundPackage()
+        if (fgPkg == "com.selim.ultragameengine") return null
+
         val targetPkg = when {
-            !fgPkg.isNullOrEmpty() && fgPkg != "com.selim.ultragameengine" -> fgPkg
+            !fgPkg.isNullOrEmpty() && !preferredPkg.isNullOrEmpty() && fgPkg != preferredPkg -> return null
+            !fgPkg.isNullOrEmpty() -> fgPkg
             !preferredPkg.isNullOrEmpty() -> preferredPkg
             else -> return null
         }
@@ -878,17 +908,35 @@ object SystemOptimizer {
             fpsStaleCount = 0
         }
 
-        val layer = cachedSurfaceLayer ?: resolveSurfaceLayerForPackage(targetPkg)?.also {
-            cachedSurfaceLayer = it
-        } ?: return null
-
-        val safeLayer = layer.replace("'", "'\\''")
-        val raw = runShizukuCommand("dumpsys SurfaceFlinger --latency '$safeLayer'", timeoutMs = 2000L)
-        val lines = raw.lines()
-        if (lines.size < 5) {
-            cachedSurfaceLayer = null
+        val cached = cachedSurfaceLayer
+        if (cached != null) {
+            val sample = queryFpsFromLayer(cached)
+            if (sample != null) return sample
+            fpsStaleCount++
+            if (fpsStaleCount >= 2) {
+                cachedSurfaceLayer = null
+                fpsStaleCount = 0
+            }
             return null
         }
+
+        val candidates = resolveSurfaceLayersForPackage(targetPkg)
+        for (layer in candidates) {
+            val sample = queryFpsFromLayer(layer)
+            if (sample != null) {
+                cachedSurfaceLayer = layer
+                fpsStaleCount = 0
+                return sample
+            }
+        }
+        return null
+    }
+
+    private fun queryFpsFromLayer(layer: String): FpsSample? {
+        val safeLayer = layer.replace("'", "'\\''")
+        val raw = runShizukuCommand("dumpsys SurfaceFlinger --latency '$safeLayer'", timeoutMs = 1800L)
+        val lines = raw.lines()
+        if (lines.size < 5) return null
 
         val presentTimes = ArrayList<Long>(lines.size)
         for (i in 1 until lines.size) {
@@ -901,21 +949,11 @@ object SystemOptimizer {
             }
         }
 
-        if (presentTimes.size < 4) {
-            fpsStaleCount++
-            if (fpsStaleCount >= 3) cachedSurfaceLayer = null
-            return null
-        }
+        if (presentTimes.size < 4) return null
 
         presentTimes.sort()
         val newest = presentTimes.last()
-        if (newest == lastFpsFrameTimestampNs) {
-            fpsStaleCount++
-            if (fpsStaleCount >= 3) cachedSurfaceLayer = null
-            return null
-        }
-
-        fpsStaleCount = 0
+        if (newest == lastFpsFrameTimestampNs) return null
         lastFpsFrameTimestampNs = newest
 
         val windowStart = newest - 2_000_000_000L
@@ -947,9 +985,9 @@ object SystemOptimizer {
         return FpsSample(avgFps = avgFps, low1PercentFps = lowFps)
     }
 
-    private fun resolveSurfaceLayerForPackage(pkg: String): String? {
+    private fun resolveSurfaceLayersForPackage(pkg: String): List<String> {
         val listOut = runShizukuCommand("dumpsys SurfaceFlinger --list", timeoutMs = 2000L)
-        if (listOut.isEmpty()) return null
+        if (listOut.isEmpty()) return emptyList()
 
         val matching = listOut.lines()
             .map { it.trim() }
@@ -960,12 +998,16 @@ object SystemOptimizer {
                     !it.contains("SnapshotStartingWindow")
             }
 
-        if (matching.isEmpty()) return null
+        if (matching.isEmpty()) return emptyList()
 
-        return matching.firstOrNull { it.contains("SurfaceView[") && it.contains("BLAST") }
-            ?: matching.firstOrNull { it.contains("SurfaceView[") }
-            ?: matching.firstOrNull { it.contains("BLAST") }
-            ?: matching.firstOrNull()
+        return matching.sortedBy { layer ->
+            when {
+                layer.contains("SurfaceView[") && layer.contains("BLAST") -> 0
+                layer.contains("SurfaceView[") -> 1
+                layer.contains("BLAST") -> 2
+                else -> 3
+            }
+        }.take(4)
     }
 
     // --- OYUN TARAMA (Android 11-15 Launcher Uyumlu, Sınırsız) ---
