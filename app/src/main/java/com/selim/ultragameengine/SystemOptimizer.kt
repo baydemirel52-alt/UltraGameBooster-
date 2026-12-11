@@ -18,7 +18,6 @@ import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.lang.reflect.Method
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -68,6 +67,20 @@ data class RamInfo(
     val totalMb: Long
 )
 
+data class CmdResult(
+    val exitCode: Int,
+    val output: String,
+    val timedOut: Boolean = false
+) {
+    val ok: Boolean
+        get() = !timedOut && exitCode == 0 &&
+            !output.contains("Exception", ignoreCase = true) &&
+            !output.contains("Error:", ignoreCase = true) &&
+            !output.contains("Unknown command", ignoreCase = true) &&
+            !output.contains("Unsupported", ignoreCase = true) &&
+            !output.contains("Failed", ignoreCase = true)
+}
+
 object SystemOptimizer {
     private const val PREFS_NAME = "ultra_engine_prefs"
     private const val KEY_ORIG_WIDTH = "orig_width"
@@ -78,7 +91,9 @@ object SystemOptimizer {
     private const val KEY_LAST_GAME_PKG = "last_game_pkg"
     private const val KEY_ORIG_PEAK_HZ = "orig_peak_hz"
     private const val KEY_ORIG_MIN_HZ = "orig_min_hz"
+    private const val KEY_ORIG_REFRESH_MODE = "orig_refresh_mode"
     private const val KEY_ORIG_HEADS_UP = "orig_heads_up"
+    private const val KEY_ORIG_DISABLE_BLUR = "orig_disable_blur"
     private const val KEY_ORIG_DNS_MODE = "orig_dns_mode"
     private const val KEY_ORIG_DNS_SPEC = "orig_dns_spec"
     private const val KEY_ORIG_DND_FILTER = "orig_dnd_filter"
@@ -97,9 +112,13 @@ object SystemOptimizer {
 
     private val SAFE_PKG_REGEX = Regex("^[a-zA-Z0-9._]+$")
     private val RESUMED_PKG_REGEX = Regex("([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)/")
+    private val THERMAL_SERVICE_CPU_REGEX = Regex("Temperature\\{mValue=([0-9.]+),\\s*mType=0\\b")
 
     @Volatile
     private var cachedCpuZonePaths: List<String>? = null
+
+    @Volatile
+    private var useThermalServiceFallback: Boolean = false
 
     @Volatile
     private var cachedSurfaceLayer: String? = null
@@ -147,15 +166,16 @@ object SystemOptimizer {
     }
 
     /**
-     * Deadlock ve sonsuz bekleme korumalı Shizuku kabuk komutu.
-     * stderr akışı stdout'a yönlendirilir ve timeout aşılırsa süreç zorla sonlandırılır.
+     * Shizuku 13.1.5 uyumlu komut çalıştırıcı.
+     * NOT: ShizukuRemoteProcess.exitValue() IllegalArgumentException fırlattığı için
+     * Java'nın 2 parametreli waitFor(timeout, unit) metodu KESİNLİKLE çağrılmaz.
      */
-    fun runShizukuCommand(cmd: String, timeoutMs: Long = 4000L): String {
-        if (!isShizukuReady()) return ""
+    fun runShizukuExec(cmd: String, timeoutMs: Long = 4000L): CmdResult {
+        if (!isShizukuReady()) return CmdResult(-1, "Shizuku bağlı değil")
         return try {
-            val method = shizukuNewProcessMethod ?: return ""
+            val method = shizukuNewProcessMethod ?: return CmdResult(-1, "newProcess erişilemedi")
             val process = method.invoke(null, arrayOf("sh", "-c", "($cmd) 2>&1"), null, null) as? Process
-                ?: return ""
+                ?: return CmdResult(-1, "Süreç başlatılamadı")
 
             val outputBuilder = StringBuilder()
             val readerThread = Thread {
@@ -170,15 +190,34 @@ object SystemOptimizer {
                 start()
             }
 
-            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                process.destroyForcibly()
+            var exitCode = -1
+            val waiterThread = Thread {
+                try {
+                    exitCode = process.waitFor()
+                } catch (_: Exception) {
+                }
+            }.apply {
+                isDaemon = true
+                start()
             }
-            readerThread.join(400)
-            outputBuilder.toString().trim()
-        } catch (_: Exception) {
-            ""
+
+            waiterThread.join(timeoutMs)
+            val timedOut = waiterThread.isAlive
+            if (timedOut) {
+                try {
+                    process.destroy()
+                } catch (_: Exception) {
+                }
+            }
+            readerThread.join(500)
+            CmdResult(exitCode = exitCode, output = outputBuilder.toString().trim(), timedOut = timedOut)
+        } catch (e: Exception) {
+            CmdResult(-1, e.message ?: "Bilinmeyen hata")
         }
+    }
+
+    fun runShizukuCommand(cmd: String, timeoutMs: Long = 4000L): String {
+        return runShizukuExec(cmd, timeoutMs).output
     }
 
     fun backupOriginalDisplay(context: Context) {
@@ -204,7 +243,6 @@ object SystemOptimizer {
             densityDpi = metrics.densityDpi
         }
 
-        // Telefon yatay tutulsa bile her zaman dikey (kısa x uzun) olarak kaydet
         val portraitW = min(rawW, rawH)
         val portraitH = max(rawW, rawH)
 
@@ -234,9 +272,11 @@ object SystemOptimizer {
             editor.putString(KEY_ORIG_PEAK_HZ, runShizukuCommand("settings get system peak_refresh_rate"))
             editor.putString(KEY_ORIG_MIN_HZ, runShizukuCommand("settings get system min_refresh_rate"))
             editor.putString(KEY_ORIG_HEADS_UP, runShizukuCommand("settings get global heads_up_notifications_enabled"))
+            editor.putString(KEY_ORIG_DISABLE_BLUR, runShizukuCommand("settings get global disable_window_blurs"))
             editor.putString(KEY_ORIG_DNS_MODE, runShizukuCommand("settings get global private_dns_mode"))
             editor.putString(KEY_ORIG_DNS_SPEC, runShizukuCommand("settings get global private_dns_specifier"))
             if (isSamsungDevice()) {
+                editor.putString(KEY_ORIG_REFRESH_MODE, runShizukuCommand("settings get secure refresh_rate_mode"))
                 editor.putString(KEY_ORIG_GAME_TEMP_CTRL, runShizukuCommand("settings get secure game_auto_temperature_control"))
             }
         }
@@ -269,6 +309,8 @@ object SystemOptimizer {
         backupOriginalDisplay(context)
         backupSystemSettingsBeforeModify(context)
         resetFpsMonitor()
+        cachedCpuZonePaths = null
+        useThermalServiceFallback = false
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val logs = mutableListOf<String>()
@@ -288,13 +330,19 @@ object SystemOptimizer {
             }
         }
 
-        // Wi-Fi Low-Latency kilidi GameOverlayService tarafından Foreground ömrü boyunca tutulur
         if (profile.lowLatencyWifi) {
             logs.add("Ağ: Düşük gecikmeli Wi-Fi donanım kilidi HUD servisiyle aktif.")
         }
 
         // 2. SHIZUKU ULTRA MOD
         if (isShizukuReady()) {
+            // Önce Shizuku kabuk bağlantısını gerçekten test et
+            val probe = runShizukuExec("id -u", timeoutMs = 2500L)
+            if (!probe.ok || probe.output.isEmpty()) {
+                logs.add("HATA: Shizuku kabuğu yanıt vermedi (${probe.output.take(80)}). Shizuku'yu yeniden başlatın.")
+                return@withContext logs.joinToString("\n")
+            }
+
             prefs.edit().apply {
                 putBoolean(KEY_IS_MODIFIED, true)
                 if (safePkg.isNotEmpty()) {
@@ -305,94 +353,134 @@ object SystemOptimizer {
             // 2A. Gerçek Arka Plan RAM Temizliği (am kill-all)
             if (profile.cleanBackgroundApps) {
                 val beforeMb = getRamInfo(context).availMb
-                runShizukuCommand("am kill-all")
+                val ramRes = runShizukuExec("am kill-all")
                 val afterMb = getRamInfo(context).availMb
                 val gained = max(0L, afterMb - beforeMb)
-                logs.add("RAM: Arka plan süreçleri temizlendi (+$gained MB açıldı, Boş: ${afterMb} MB).")
+                if (ramRes.ok) {
+                    logs.add("RAM: Arka plan süreçleri temizlendi (+$gained MB açıldı, Boş: ${afterMb} MB).")
+                } else {
+                    logs.add("RAM: Temizleme reddedildi (${ramRes.output.take(60)}).")
+                }
             }
 
-            // 2B. Sürüm Duyarlı Oyun Ölçekleme & GameManager (Çift ölçekleme YOK)
+            // 2B. Sürüm Duyarlı Oyun Ölçekleme & GameManager (Doğrulamalı)
             val scaleStr = String.format(Locale.US, "%.2f", profile.resolutionScale.coerceIn(0.60f, 1.0f))
             val useScale = profile.resolutionScale < 0.99f
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && safePkg.isNotEmpty()) {
-                // Android 14+
-                runShizukuCommand("cmd game mode performance $safePkg")
+                // Android 14+: Custom Game Mode (--mode yazmadan doğrudan --downscale / --fps)
                 val setCmd = buildString {
-                    append("cmd game set --mode performance")
+                    append("cmd game set")
                     if (useScale) append(" --downscale $scaleStr")
                     append(" --fps ${profile.targetHz}")
                     append(" $safePkg")
                 }
-                runShizukuCommand(setCmd)
-                logs.add("Game API (A14+): Performans modu" + (if (useScale) ", %${(profile.resolutionScale * 100).roundToInt()} ölçek" else "") + ", ${profile.targetHz} FPS tavanı.")
+                val setRes = runShizukuExec(setCmd)
+                if (setRes.ok) {
+                    logs.add("Game API (A14+): Uygulandı" + (if (useScale) " (%${(profile.resolutionScale * 100).roundToInt()} ölçek, " else " (") + "${profile.targetHz} FPS tavanı).")
+                } else {
+                    val perfRes = runShizukuExec("cmd game mode performance $safePkg")
+                    if (perfRes.ok) {
+                        logs.add("Game API (A14+): Performans modu aktif (Özel ölçekleme desteklenmedi).")
+                    } else {
+                        logs.add("Game API (A14+): Oyun/sistem reddetti (${setRes.output.take(70)}).")
+                    }
+                }
             } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU && safePkg.isNotEmpty()) {
-                // Android 13
-                runShizukuCommand("cmd game mode performance $safePkg")
                 val overlayVal = if (useScale) {
                     "mode=2,downscaleFactor=$scaleStr,fps=${profile.targetHz}"
                 } else {
                     "mode=2,fps=${profile.targetHz}"
                 }
-                runShizukuCommand("device_config put game_overlay $safePkg $overlayVal")
-                logs.add("Game API (A13): Performans modu" + (if (useScale) ", %${(profile.resolutionScale * 100).roundToInt()} ölçek" else "") + ", ${profile.targetHz} FPS.")
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && safePkg.isNotEmpty()) {
-                // Android 12
-                runShizukuCommand("cmd game mode performance $safePkg")
-                if (useScale) {
-                    runShizukuCommand("cmd game downscale $scaleStr $safePkg")
+                val r1 = runShizukuExec("device_config put game_overlay $safePkg $overlayVal")
+                val r2 = runShizukuExec("cmd game mode performance $safePkg")
+                if (r1.ok || r2.ok) {
+                    logs.add("Game API (A13): Uygulandı" + (if (useScale) " (%${(profile.resolutionScale * 100).roundToInt()} ölçek, " else " (") + "${profile.targetHz} FPS).")
+                } else {
+                    logs.add("Game API (A13): Sistem reddetti (${r2.output.take(70)}).")
                 }
-                logs.add("Game API (A12): Performans modu" + (if (useScale) " ve %${(profile.resolutionScale * 100).roundToInt()} ölçek" else "") + " aktif.")
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && safePkg.isNotEmpty()) {
+                val r1 = runShizukuExec("cmd game mode performance $safePkg")
+                val r2 = if (useScale) runShizukuExec("cmd game downscale $scaleStr $safePkg") else CmdResult(0, "")
+                if (r1.ok || r2.ok) {
+                    logs.add("Game API (A12): Performans modu" + (if (useScale && r2.ok) " ve %${(profile.resolutionScale * 100).roundToInt()} ölçek" else "") + " aktif.")
+                } else {
+                    logs.add("Game API (A12): Sistem reddetti.")
+                }
             } else if (useScale) {
-                // Sadece Android 11 ve altı için güvenli wm size yedek yolu
                 val origW = prefs.getInt(KEY_ORIG_WIDTH, 1080)
                 val origH = prefs.getInt(KEY_ORIG_HEIGHT, 2400)
                 val origDensity = prefs.getInt(KEY_ORIG_DENSITY, 0)
                 val targetW = ((origW * profile.resolutionScale).roundToInt() / 8) * 8
                 val targetH = (((targetW.toFloat() * origH / origW).roundToInt()) / 2) * 2
                 if (targetW >= 480 && targetH >= 800) {
-                    runShizukuCommand("wm size ${targetW}x${targetH}")
-                    if (origDensity > 0 && origW > 0) {
-                        val targetDensity = (origDensity.toFloat() * targetW / origW).roundToInt()
-                        runShizukuCommand("wm density $targetDensity")
+                    val wmRes = runShizukuExec("wm size ${targetW}x${targetH}")
+                    if (wmRes.ok) {
+                        if (origDensity > 0 && origW > 0) {
+                            val targetDensity = (origDensity.toFloat() * targetW / origW).roundToInt()
+                            runShizukuExec("wm density $targetDensity")
+                        }
+                        prefs.edit().putBoolean(KEY_USED_WM_SIZE, true).apply()
+                        logs.add("GPU Ölçekleme (Legacy): ${targetW}x${targetH} uygulandı.")
+                    } else {
+                        logs.add("GPU Ölçekleme: Engellendi.")
                     }
-                    prefs.edit().putBoolean(KEY_USED_WM_SIZE, true).apply()
-                    logs.add("GPU Ölçekleme (Legacy): ${targetW}x${targetH} uygulandı.")
                 }
             }
 
             // 2C. Ekran Yenileme Hızı (Hz) Kilidi
             val hzStr = String.format(Locale.US, "%.1f", profile.targetHz.toFloat())
-            runShizukuCommand("settings put system peak_refresh_rate $hzStr")
-            runShizukuCommand("settings put system min_refresh_rate $hzStr")
-            logs.add("Ekran: ${profile.targetHz} Hz kilitlendi.")
-
-            // 2D. Sabit Yüksek Performans Modu (Frekans düşüşünü azaltır)
-            if (profile.fixedPerformanceMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runShizukuCommand("cmd power set-fixed-performance-mode-enabled true")
-                prefs.edit().putBoolean(KEY_MODIFIED_FIXED_PERF, true).apply()
-                logs.add("CPU/GPU: Sabit performans modu aktif (44°C+ otomatik kapanır).")
+            if (isSamsungDevice()) {
+                val modeVal = if (profile.targetHz <= 60) "0" else "1"
+                runShizukuExec("settings put secure refresh_rate_mode $modeVal")
+            }
+            val peakRes = runShizukuExec("settings put system peak_refresh_rate $hzStr")
+            val minRes = runShizukuExec("settings put system min_refresh_rate $hzStr")
+            if (peakRes.ok && minRes.ok) {
+                logs.add("Ekran: ${profile.targetHz} Hz hedefi uygulandı.")
+            } else {
+                logs.add("Ekran: Hz kilidi sistem tarafından engellendi.")
             }
 
-            // 2E. GPU Blur & Bildirim Şeridi (Heads-up) Kapatma
-            if (profile.disableBlurAndHeadsUp) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    runShizukuCommand("wm disable-blur 1")
+            // 2D. Sabit Yüksek Performans Modu (Doğrulamalı)
+            if (profile.fixedPerformanceMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val perfRes = runShizukuExec("cmd power set-fixed-performance-mode-enabled true")
+                if (perfRes.ok) {
+                    prefs.edit().putBoolean(KEY_MODIFIED_FIXED_PERF, true).apply()
+                    logs.add("CPU/GPU: Sabit performans modu aktif (44°C+ otomatik kapanır).")
+                } else {
+                    logs.add("CPU/GPU: Cihaz sabit performans modunu desteklemiyor (${perfRes.output.take(60)}).")
                 }
-                runShizukuCommand("settings put global heads_up_notifications_enabled 0")
-                prefs.edit().putBoolean(KEY_MODIFIED_BLUR, true).apply()
-                logs.add("Arayüz: Pencere bulanıklığı ve açılır bildirim şeritleri kapatıldı.")
+            }
+
+            // 2E. GPU Blur (Samsung uyumlu) & Bildirim Şeridi (Heads-up) Kapatma
+            if (profile.disableBlurAndHeadsUp) {
+                val blurSettingRes = runShizukuExec("settings put global disable_window_blurs 1")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runShizukuExec("wm disable-blur 1")
+                }
+                val headsUpRes = runShizukuExec("settings put global heads_up_notifications_enabled 0")
+                if (blurSettingRes.ok || headsUpRes.ok) {
+                    prefs.edit().putBoolean(KEY_MODIFIED_BLUR, true).apply()
+                    logs.add("Arayüz: Pencere bulanıklığı ve açılır bildirim şeritleri kapatıldı.")
+                } else {
+                    logs.add("Arayüz: Blur/bildirim ayarı engellendi.")
+                }
             }
 
             // 2F. Hızlı Özel DNS (Cloudflare 1.1.1.1)
             if (profile.enableFastDns && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runShizukuCommand("settings put global private_dns_mode hostname")
-                runShizukuCommand("settings put global private_dns_specifier one.one.one.one")
-                prefs.edit().putBoolean(KEY_MODIFIED_DNS, true).apply()
-                logs.add("DNS: Cloudflare (one.one.one.one) Özel DNS aktif.")
+                val d1 = runShizukuExec("settings put global private_dns_mode hostname")
+                val d2 = runShizukuExec("settings put global private_dns_specifier one.one.one.one")
+                if (d1.ok && d2.ok) {
+                    prefs.edit().putBoolean(KEY_MODIFIED_DNS, true).apply()
+                    logs.add("DNS: Cloudflare (one.one.one.one) Özel DNS aktif.")
+                } else {
+                    logs.add("DNS: Özel DNS değiştirilemedi.")
+                }
             }
 
-            // 2G. Samsung GOS Kapatma (Sadece Samsung cihazlar)
+            // 2G. Samsung GOS Kapatma (Sadece Samsung cihazlar, gerçek doğrulamalı)
             if (isSamsungDevice()) {
                 if (profile.disableSamsungGos) {
                     if (!prefs.contains(KEY_ORIG_GAME_TEMP_CTRL)) {
@@ -403,23 +491,20 @@ object SystemOptimizer {
                     val disabledNow = mutableListOf<String>()
                     val blockedNow = mutableListOf<String>()
                     for (gosPkg in SAMSUNG_GOS_PACKAGES) {
-                        val pkgPath = runShizukuCommand("pm path $gosPkg")
-                        if (!pkgPath.contains("package:")) continue
+                        val pathRes = runShizukuExec("pm path $gosPkg")
+                        if (!pathRes.output.contains("package:")) continue
 
-                        val disableOut = runShizukuCommand("pm disable-user --user 0 $gosPkg")
-                        runShizukuCommand("am force-stop $gosPkg")
-                        if (disableOut.contains("disabled", ignoreCase = true)) {
+                        val disableRes = runShizukuExec("pm disable-user --user 0 $gosPkg")
+                        runShizukuExec("am force-stop $gosPkg")
+                        if (disableRes.exitCode == 0 && disableRes.output.contains("disabled", ignoreCase = true)) {
                             disabledNow.add(gosPkg)
                         } else {
-                            blockedNow.add(gosPkg)
+                            blockedNow.add("$gosPkg (${disableRes.output.take(40)})")
                         }
                     }
 
-                    val tempOut = runShizukuCommand("settings put secure game_auto_temperature_control 0")
-                    val tempOk = !tempOut.contains("Exception", ignoreCase = true) &&
-                        !tempOut.contains("Error", ignoreCase = true)
-
-                    if (disabledNow.isNotEmpty() || tempOk) {
+                    val tempRes = runShizukuExec("settings put secure game_auto_temperature_control 0")
+                    if (disabledNow.isNotEmpty() || tempRes.ok) {
                         val combinedDisabled = prefs.getString(KEY_DISABLED_GOS_PKGS, "")
                             ?.split(",")
                             ?.filter { it.isNotBlank() }
@@ -437,14 +522,13 @@ object SystemOptimizer {
                             logs.add("Samsung GOS: ${disabledNow.size} paket kapatıldı (Game Booster korundu, Acil Sıfırla ile geri açılır).")
                         }
                         blockedNow.isNotEmpty() -> {
-                            logs.add("Samsung GOS: One UI paketi devre dışı bırakmaya izin vermedi; sadece otomatik termal kısıcı (0) uygulandı.")
+                            logs.add("Samsung GOS: One UI paket kapatmayı engelledi; otomatik termal kısıcı (0) " + (if (tempRes.ok) "uygulandı." else "de engellendi."))
                         }
                         else -> {
-                            logs.add("Samsung GOS: GOS paketi bulunamadı; sadece otomatik termal kısıcı (0) uygulandı.")
+                            logs.add("Samsung GOS: Cihazda GOS/SmartFPS paketi yok; termal kısıcı (0) " + (if (tempRes.ok) "uygulandı." else "engellendi."))
                         }
                     }
                 } else if (prefs.getBoolean(KEY_MODIFIED_SAMSUNG_GOS, false)) {
-                    // Kullanıcı anahtarı sonradan kapattıysa GOS'u geri aç
                     if (restoreSamsungGos(prefs, timeout = 4000L)) {
                         logs.add("Samsung GOS: Anahtar kapalı olduğu için orijinal haline geri açıldı.")
                     }
@@ -457,19 +541,16 @@ object SystemOptimizer {
         logs.joinToString("\n")
     }
 
-    /**
-     * Tek seferlik ART derleme ve önbellek temizliği (oyun başlatmayı dondurmaması için ayrı çalışır).
-     */
     suspend fun prepareGameMaintenance(packageName: String): String = withContext(Dispatchers.IO) {
         if (!isShizukuReady()) return@withContext "Bakım aracı için Shizuku bağlantısı gerekiyor."
         if (!SAFE_PKG_REGEX.matches(packageName)) return@withContext "Geçersiz paket adı."
 
-        runShizukuCommand("pm trim-caches 512M", timeoutMs = 8000L)
-        val compileOut = runShizukuCommand("cmd package compile -m speed-profile $packageName", timeoutMs = 45_000L)
-        if (compileOut.contains("Success", ignoreCase = true) || compileOut.isEmpty()) {
+        runShizukuExec("pm trim-caches 512M", timeoutMs = 8000L)
+        val compileRes = runShizukuExec("cmd package compile -m speed-profile $packageName", timeoutMs = 45_000L)
+        if (compileRes.ok || compileRes.output.contains("Success", ignoreCase = true)) {
             "Hazırlık tamamlandı: Önbellek temizlendi ve '$packageName' ART profili optimize edildi."
         } else {
-            "Önbellek temizlendi. ART sonucu: ${compileOut.take(120)}"
+            "Önbellek temizlendi. ART sonucu: ${compileRes.output.take(120)}"
         }
     }
 
@@ -479,9 +560,8 @@ object SystemOptimizer {
 
     fun restoreOriginalSystemSettingsSync(context: Context, fastMode: Boolean = false): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val timeout = if (fastMode) 1200L else 4000L
+        val timeout = if (fastMode) 1500L else 4000L
 
-        // 1. DND'yi orijinal haline döndür
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.isNotificationPolicyAccessGranted) {
@@ -491,42 +571,44 @@ object SystemOptimizer {
         } catch (_: Exception) {
         }
 
-        // 2. Shizuku ayarlarını tam olarak geri yükle
         if (isShizukuReady()) {
             val lastPkg = prefs.getString(KEY_LAST_GAME_PKG, "") ?: ""
             if (lastPkg.isNotEmpty() && SAFE_PKG_REGEX.matches(lastPkg)) {
                 when {
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-                        runShizukuCommand("cmd game reset $lastPkg", timeout)
-                        runShizukuCommand("cmd game mode standard $lastPkg", timeout)
+                        runShizukuExec("cmd game reset $lastPkg", timeout)
+                        runShizukuExec("cmd game mode standard $lastPkg", timeout)
                     }
                     Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU -> {
-                        runShizukuCommand("device_config delete game_overlay $lastPkg", timeout)
-                        runShizukuCommand("cmd game mode standard $lastPkg", timeout)
+                        runShizukuExec("device_config delete game_overlay $lastPkg", timeout)
+                        runShizukuExec("cmd game mode standard $lastPkg", timeout)
                     }
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                        runShizukuCommand("cmd game downscale disable $lastPkg", timeout)
-                        runShizukuCommand("cmd game mode standard $lastPkg", timeout)
+                        runShizukuExec("cmd game downscale disable $lastPkg", timeout)
+                        runShizukuExec("cmd game mode standard $lastPkg", timeout)
                     }
                 }
             }
 
             if (prefs.getBoolean(KEY_USED_WM_SIZE, false)) {
-                runShizukuCommand("wm size reset", timeout)
-                runShizukuCommand("wm density reset", timeout)
+                runShizukuExec("wm size reset", timeout)
+                runShizukuExec("wm density reset", timeout)
             }
 
-            // Hz ayarlarını orijinal değerine (veya fabrika null durumuna) döndür
             restoreSetting("system", "peak_refresh_rate", prefs.getString(KEY_ORIG_PEAK_HZ, null), timeout)
             restoreSetting("system", "min_refresh_rate", prefs.getString(KEY_ORIG_MIN_HZ, null), timeout)
+            if (isSamsungDevice() && prefs.contains(KEY_ORIG_REFRESH_MODE)) {
+                restoreSetting("secure", "refresh_rate_mode", prefs.getString(KEY_ORIG_REFRESH_MODE, null), timeout)
+            }
 
             if (prefs.getBoolean(KEY_MODIFIED_FIXED_PERF, false)) {
-                runShizukuCommand("cmd power set-fixed-performance-mode-enabled false", timeout)
+                runShizukuExec("cmd power set-fixed-performance-mode-enabled false", timeout)
             }
 
             if (prefs.getBoolean(KEY_MODIFIED_BLUR, false)) {
+                restoreSetting("global", "disable_window_blurs", prefs.getString(KEY_ORIG_DISABLE_BLUR, null), timeout)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    runShizukuCommand("wm disable-blur 0", timeout)
+                    runShizukuExec("wm disable-blur 0", timeout)
                 }
                 val origHeadsUp = prefs.getString(KEY_ORIG_HEADS_UP, "1")
                 restoreSetting("global", "heads_up_notifications_enabled", origHeadsUp ?: "1", timeout)
@@ -548,7 +630,6 @@ object SystemOptimizer {
             }
         }
 
-        // Shizuku bağlı değilse donanım/GOS bayraklarını SİLME; Shizuku açılınca geri alınabilsin
         val hasPendingShizukuChanges = prefs.getBoolean(KEY_IS_MODIFIED, false) ||
             prefs.getBoolean(KEY_MODIFIED_SAMSUNG_GOS, false)
         return if (hasPendingShizukuChanges) {
@@ -568,7 +649,7 @@ object SystemOptimizer {
             ?: emptyList()
 
         for (gosPkg in disabledPkgs) {
-            runShizukuCommand("pm enable --user 0 $gosPkg", timeout)
+            runShizukuExec("pm enable --user 0 $gosPkg", timeout)
         }
 
         restoreSetting(
@@ -590,7 +671,7 @@ object SystemOptimizer {
     fun disableFixedPerformanceModeOnly() {
         if (!isShizukuReady()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runShizukuCommand("cmd power set-fixed-performance-mode-enabled false", timeoutMs = 2000L)
+            runShizukuExec("cmd power set-fixed-performance-mode-enabled false", timeoutMs = 2000L)
         }
     }
 
@@ -605,7 +686,9 @@ object SystemOptimizer {
             .remove(KEY_DISABLED_GOS_PKGS)
             .remove(KEY_ORIG_PEAK_HZ)
             .remove(KEY_ORIG_MIN_HZ)
+            .remove(KEY_ORIG_REFRESH_MODE)
             .remove(KEY_ORIG_HEADS_UP)
+            .remove(KEY_ORIG_DISABLE_BLUR)
             .remove(KEY_ORIG_DNS_MODE)
             .remove(KEY_ORIG_DNS_SPEC)
             .remove(KEY_ORIG_DND_FILTER)
@@ -616,11 +699,11 @@ object SystemOptimizer {
     private fun restoreSetting(namespace: String, key: String, origVal: String?, timeout: Long) {
         val cleaned = origVal?.trim()
         if (cleaned.isNullOrEmpty() || cleaned.equals("null", ignoreCase = true)) {
-            runShizukuCommand("settings delete $namespace $key", timeout)
+            runShizukuExec("settings delete $namespace $key", timeout)
         } else if (SAFE_PKG_REGEX.matches(cleaned) || cleaned.matches(Regex("^[0-9.a-zA-Z_-]+$"))) {
-            runShizukuCommand("settings put $namespace $key $cleaned", timeout)
+            runShizukuExec("settings put $namespace $key $cleaned", timeout)
         } else {
-            runShizukuCommand("settings delete $namespace $key", timeout)
+            runShizukuExec("settings delete $namespace $key", timeout)
         }
     }
 
@@ -670,7 +753,7 @@ object SystemOptimizer {
             0
         }
 
-        val label = when (statusCode) {
+        val baseLabel = when (statusCode) {
             0 -> "SERİN"
             1 -> "ILIK"
             2 -> "ISINIYOR"
@@ -693,29 +776,47 @@ object SystemOptimizer {
             }
         }
 
+        val displayLabel = if (cachedHeadroomPercent != null) "$baseLabel · YÜK" else baseLabel
         return ThermalSnapshot(
             statusCode = statusCode,
-            statusLabel = label,
+            statusLabel = displayLabel,
             headroomPercent = cachedHeadroomPercent
         )
     }
 
-    // --- TELEMETRİ (Shizuku): CPU Sıcaklığı, Gerçek FPS ve Ön Plan Tespiti ---
+    // --- TELEMETRİ (Shizuku): CPU Sıcaklığı (/sys/class/thermal + dumpsys thermalservice yedeği) ---
     fun getCpuTemperature(): Float {
         if (!isShizukuReady()) return -1f
         return try {
-            val paths = cachedCpuZonePaths ?: resolveCpuThermalZonePaths()
-            if (paths.isEmpty()) return -1f
-            val maxC = runShizukuCommand("cat " + paths.joinToString(" ") + " 2>/dev/null", timeoutMs = 2000L)
-                .lines()
-                .mapNotNull { it.trim().toFloatOrNull() }
-                .map { raw -> if (raw > 1000f) raw / 1000f else if (raw > 100f) raw / 10f else raw }
-                .filter { it in 20f..120f }
-                .maxOrNull() ?: return -1f
-            (maxC * 10f).roundToInt() / 10f
+            if (!useThermalServiceFallback) {
+                val paths = cachedCpuZonePaths ?: resolveCpuThermalZonePaths()
+                if (paths.isNotEmpty()) {
+                    val maxC = runShizukuCommand("cat " + paths.joinToString(" ") + " 2>/dev/null", timeoutMs = 2000L)
+                        .lines()
+                        .mapNotNull { it.trim().toFloatOrNull() }
+                        .map { raw -> if (raw > 1000f) raw / 1000f else if (raw > 100f) raw / 10f else raw }
+                        .filter { it in 20f..120f }
+                        .maxOrNull()
+                    if (maxC != null) {
+                        return (maxC * 10f).roundToInt() / 10f
+                    }
+                }
+                useThermalServiceFallback = true
+            }
+            readCpuTempFromThermalService()
         } catch (_: Exception) {
             -1f
         }
+    }
+
+    private fun readCpuTempFromThermalService(): Float {
+        val out = runShizukuCommand("dumpsys thermalservice", timeoutMs = 2500L)
+        if (out.isEmpty()) return -1f
+        val maxC = THERMAL_SERVICE_CPU_REGEX.findAll(out)
+            .mapNotNull { it.groupValues[1].toFloatOrNull() }
+            .filter { it in 20f..120f }
+            .maxOrNull() ?: return -1f
+        return (maxC * 10f).roundToInt() / 10f
     }
 
     private fun resolveCpuThermalZonePaths(): List<String> {
@@ -729,7 +830,8 @@ object SystemOptimizer {
 
         var cpuZones = zones.filter { (_, type) ->
             type.contains("cpu") || type.contains("soc") || type.contains("big") ||
-                type.contains("little") || type == "mid" || type.contains("cluster")
+                type.contains("little") || type == "mid" || type.contains("cluster") ||
+                type.contains("ap")
         }
         if (cpuZones.isEmpty()) {
             cpuZones = zones.filter { (_, type) -> type.contains("tsens") }.take(8)
@@ -756,12 +858,17 @@ object SystemOptimizer {
     }
 
     /**
-     * SurfaceFlinger kare zaman damgalarından gerçek FPS ve %1 Low (drop) ölçümü.
+     * SurfaceFlinger kare zaman damgalarından gerçek FPS ve %1 Low ölçümü.
      * Okuyamazsa sahte sayı üretmez, null döner.
      */
     fun readRealFpsSample(preferredPkg: String?): FpsSample? {
         if (!isShizukuReady()) return null
-        val targetPkg = preferredPkg?.takeIf { it.isNotEmpty() } ?: getForegroundPackage() ?: return null
+        val fgPkg = getForegroundPackage()
+        val targetPkg = when {
+            !fgPkg.isNullOrEmpty() && fgPkg != "com.selim.ultragameengine" -> fgPkg
+            !preferredPkg.isNullOrEmpty() -> preferredPkg
+            else -> return null
+        }
         if (!SAFE_PKG_REGEX.matches(targetPkg)) return null
 
         if (lastSurfaceLayerPkg != targetPkg) {
