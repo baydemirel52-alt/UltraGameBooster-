@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.BatteryManager
@@ -39,6 +40,7 @@ data class GameProfile(
     val cleanBackgroundApps: Boolean = true,
     val disableBlurAndHeadsUp: Boolean = true,
     val enableFastDns: Boolean = false,
+    val disableSamsungGos: Boolean = false,
     val autoRestoreOnExit: Boolean = true,
     val enableCrosshair: Boolean = false,
     val crosshairStyle: Int = 0
@@ -80,9 +82,18 @@ object SystemOptimizer {
     private const val KEY_ORIG_DNS_MODE = "orig_dns_mode"
     private const val KEY_ORIG_DNS_SPEC = "orig_dns_spec"
     private const val KEY_ORIG_DND_FILTER = "orig_dnd_filter"
+    private const val KEY_ORIG_GAME_TEMP_CTRL = "orig_game_temp_ctrl"
     private const val KEY_MODIFIED_BLUR = "modified_blur"
     private const val KEY_MODIFIED_DNS = "modified_dns"
     private const val KEY_MODIFIED_FIXED_PERF = "modified_fixed_perf"
+    private const val KEY_MODIFIED_SAMSUNG_GOS = "modified_samsung_gos"
+    private const val KEY_DISABLED_GOS_PKGS = "disabled_gos_pkgs"
+
+    // Game Booster (gametools) bilinçli olarak hariç tutulur; Bypass Charging bozulmaz
+    private val SAMSUNG_GOS_PACKAGES = listOf(
+        "com.samsung.android.game.gos",
+        "com.sec.android.smartfpsadjuster"
+    )
 
     private val SAFE_PKG_REGEX = Regex("^[a-zA-Z0-9._]+$")
     private val RESUMED_PKG_REGEX = Regex("([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)/")
@@ -121,6 +132,10 @@ object SystemOptimizer {
         } catch (_: Exception) {
             null
         }
+    }
+
+    fun isSamsungDevice(): Boolean {
+        return Build.MANUFACTURER.equals("samsung", ignoreCase = true)
     }
 
     fun isShizukuReady(): Boolean {
@@ -221,6 +236,9 @@ object SystemOptimizer {
             editor.putString(KEY_ORIG_HEADS_UP, runShizukuCommand("settings get global heads_up_notifications_enabled"))
             editor.putString(KEY_ORIG_DNS_MODE, runShizukuCommand("settings get global private_dns_mode"))
             editor.putString(KEY_ORIG_DNS_SPEC, runShizukuCommand("settings get global private_dns_specifier"))
+            if (isSamsungDevice()) {
+                editor.putString(KEY_ORIG_GAME_TEMP_CTRL, runShizukuCommand("settings get secure game_auto_temperature_control"))
+            }
         }
         editor.apply()
     }
@@ -277,11 +295,12 @@ object SystemOptimizer {
 
         // 2. SHIZUKU ULTRA MOD
         if (isShizukuReady()) {
-            val editor = prefs.edit()
-            editor.putBoolean(KEY_IS_MODIFIED, true)
-            if (safePkg.isNotEmpty()) {
-                editor.putString(KEY_LAST_GAME_PKG, safePkg)
-            }
+            prefs.edit().apply {
+                putBoolean(KEY_IS_MODIFIED, true)
+                if (safePkg.isNotEmpty()) {
+                    putString(KEY_LAST_GAME_PKG, safePkg)
+                }
+            }.apply()
 
             // 2A. Gerçek Arka Plan RAM Temizliği (am kill-all)
             if (profile.cleanBackgroundApps) {
@@ -337,7 +356,7 @@ object SystemOptimizer {
                         val targetDensity = (origDensity.toFloat() * targetW / origW).roundToInt()
                         runShizukuCommand("wm density $targetDensity")
                     }
-                    editor.putBoolean(KEY_USED_WM_SIZE, true)
+                    prefs.edit().putBoolean(KEY_USED_WM_SIZE, true).apply()
                     logs.add("GPU Ölçekleme (Legacy): ${targetW}x${targetH} uygulandı.")
                 }
             }
@@ -351,7 +370,7 @@ object SystemOptimizer {
             // 2D. Sabit Yüksek Performans Modu (Frekans düşüşünü azaltır)
             if (profile.fixedPerformanceMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 runShizukuCommand("cmd power set-fixed-performance-mode-enabled true")
-                editor.putBoolean(KEY_MODIFIED_FIXED_PERF, true)
+                prefs.edit().putBoolean(KEY_MODIFIED_FIXED_PERF, true).apply()
                 logs.add("CPU/GPU: Sabit performans modu aktif (44°C+ otomatik kapanır).")
             }
 
@@ -361,7 +380,7 @@ object SystemOptimizer {
                     runShizukuCommand("wm disable-blur 1")
                 }
                 runShizukuCommand("settings put global heads_up_notifications_enabled 0")
-                editor.putBoolean(KEY_MODIFIED_BLUR, true)
+                prefs.edit().putBoolean(KEY_MODIFIED_BLUR, true).apply()
                 logs.add("Arayüz: Pencere bulanıklığı ve açılır bildirim şeritleri kapatıldı.")
             }
 
@@ -369,13 +388,70 @@ object SystemOptimizer {
             if (profile.enableFastDns && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runShizukuCommand("settings put global private_dns_mode hostname")
                 runShizukuCommand("settings put global private_dns_specifier one.one.one.one")
-                editor.putBoolean(KEY_MODIFIED_DNS, true)
+                prefs.edit().putBoolean(KEY_MODIFIED_DNS, true).apply()
                 logs.add("DNS: Cloudflare (one.one.one.one) Özel DNS aktif.")
             }
 
-            editor.apply()
+            // 2G. Samsung GOS Kapatma (Sadece Samsung cihazlar)
+            if (isSamsungDevice()) {
+                if (profile.disableSamsungGos) {
+                    if (!prefs.contains(KEY_ORIG_GAME_TEMP_CTRL)) {
+                        val origTemp = runShizukuCommand("settings get secure game_auto_temperature_control")
+                        prefs.edit().putString(KEY_ORIG_GAME_TEMP_CTRL, origTemp).apply()
+                    }
+
+                    val disabledNow = mutableListOf<String>()
+                    val blockedNow = mutableListOf<String>()
+                    for (gosPkg in SAMSUNG_GOS_PACKAGES) {
+                        val pkgPath = runShizukuCommand("pm path $gosPkg")
+                        if (!pkgPath.contains("package:")) continue
+
+                        val disableOut = runShizukuCommand("pm disable-user --user 0 $gosPkg")
+                        runShizukuCommand("am force-stop $gosPkg")
+                        if (disableOut.contains("disabled", ignoreCase = true)) {
+                            disabledNow.add(gosPkg)
+                        } else {
+                            blockedNow.add(gosPkg)
+                        }
+                    }
+
+                    val tempOut = runShizukuCommand("settings put secure game_auto_temperature_control 0")
+                    val tempOk = !tempOut.contains("Exception", ignoreCase = true) &&
+                        !tempOut.contains("Error", ignoreCase = true)
+
+                    if (disabledNow.isNotEmpty() || tempOk) {
+                        val combinedDisabled = prefs.getString(KEY_DISABLED_GOS_PKGS, "")
+                            ?.split(",")
+                            ?.filter { it.isNotBlank() }
+                            ?.toMutableSet() ?: mutableSetOf()
+                        combinedDisabled.addAll(disabledNow)
+
+                        prefs.edit()
+                            .putBoolean(KEY_MODIFIED_SAMSUNG_GOS, true)
+                            .putString(KEY_DISABLED_GOS_PKGS, combinedDisabled.joinToString(","))
+                            .apply()
+                    }
+
+                    when {
+                        disabledNow.isNotEmpty() -> {
+                            logs.add("Samsung GOS: ${disabledNow.size} paket kapatıldı (Game Booster korundu, Acil Sıfırla ile geri açılır).")
+                        }
+                        blockedNow.isNotEmpty() -> {
+                            logs.add("Samsung GOS: One UI paketi devre dışı bırakmaya izin vermedi; sadece otomatik termal kısıcı (0) uygulandı.")
+                        }
+                        else -> {
+                            logs.add("Samsung GOS: GOS paketi bulunamadı; sadece otomatik termal kısıcı (0) uygulandı.")
+                        }
+                    }
+                } else if (prefs.getBoolean(KEY_MODIFIED_SAMSUNG_GOS, false)) {
+                    // Kullanıcı anahtarı sonradan kapattıysa GOS'u geri aç
+                    if (restoreSamsungGos(prefs, timeout = 4000L)) {
+                        logs.add("Samsung GOS: Anahtar kapalı olduğu için orijinal haline geri açıldı.")
+                    }
+                }
+            }
         } else {
-            logs.add("Mod: Standart Mod aktif (Donanım ölçekleme/FPS/RAM için Shizuku bağlayın).")
+            logs.add("Mod: Standart Mod aktif (Donanım ölçekleme/FPS/RAM/GOS için Shizuku bağlayın).")
         }
 
         logs.joinToString("\n")
@@ -461,13 +537,54 @@ object SystemOptimizer {
                 restoreSetting("global", "private_dns_specifier", prefs.getString(KEY_ORIG_DNS_SPEC, null), timeout)
             }
 
+            val gosRestored = restoreSamsungGos(prefs, timeout)
+
             clearModifiedFlags(context)
             resetFpsMonitor()
-            return "Tüm oyun ölçekleme, Hz, DNS, performans ve bildirim ayarları orijinal haline döndürüldü."
+            return if (gosRestored) {
+                "Tüm oyun ölçekleme, Hz, DNS, performans, bildirim ayarları ve Samsung GOS orijinal haline döndürüldü."
+            } else {
+                "Tüm oyun ölçekleme, Hz, DNS, performans ve bildirim ayarları orijinal haline döndürüldü."
+            }
         }
 
-        clearModifiedFlags(context)
-        return "Standart bildirim ve HUD ayarları sıfırlandı."
+        // Shizuku bağlı değilse donanım/GOS bayraklarını SİLME; Shizuku açılınca geri alınabilsin
+        val hasPendingShizukuChanges = prefs.getBoolean(KEY_IS_MODIFIED, false) ||
+            prefs.getBoolean(KEY_MODIFIED_SAMSUNG_GOS, false)
+        return if (hasPendingShizukuChanges) {
+            "Standart bildirim ayarları sıfırlandı. Shizuku bağlı olmadığı için donanım/GOS ayarları sıfırlanamadı — Shizuku'yu başlatıp tekrar Sıfırla'ya basın."
+        } else {
+            "Standart bildirim ve HUD ayarları sıfırlandı."
+        }
+    }
+
+    private fun restoreSamsungGos(prefs: SharedPreferences, timeout: Long): Boolean {
+        if (!prefs.getBoolean(KEY_MODIFIED_SAMSUNG_GOS, false) || !isSamsungDevice()) return false
+
+        val disabledPkgs = prefs.getString(KEY_DISABLED_GOS_PKGS, "")
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() && SAFE_PKG_REGEX.matches(it) }
+            ?: emptyList()
+
+        for (gosPkg in disabledPkgs) {
+            runShizukuCommand("pm enable --user 0 $gosPkg", timeout)
+        }
+
+        restoreSetting(
+            "secure",
+            "game_auto_temperature_control",
+            prefs.getString(KEY_ORIG_GAME_TEMP_CTRL, null),
+            timeout
+        )
+
+        prefs.edit()
+            .putBoolean(KEY_MODIFIED_SAMSUNG_GOS, false)
+            .remove(KEY_DISABLED_GOS_PKGS)
+            .remove(KEY_ORIG_GAME_TEMP_CTRL)
+            .apply()
+
+        return true
     }
 
     fun disableFixedPerformanceModeOnly() {
@@ -484,6 +601,15 @@ object SystemOptimizer {
             .putBoolean(KEY_MODIFIED_BLUR, false)
             .putBoolean(KEY_MODIFIED_DNS, false)
             .putBoolean(KEY_MODIFIED_FIXED_PERF, false)
+            .putBoolean(KEY_MODIFIED_SAMSUNG_GOS, false)
+            .remove(KEY_DISABLED_GOS_PKGS)
+            .remove(KEY_ORIG_PEAK_HZ)
+            .remove(KEY_ORIG_MIN_HZ)
+            .remove(KEY_ORIG_HEADS_UP)
+            .remove(KEY_ORIG_DNS_MODE)
+            .remove(KEY_ORIG_DNS_SPEC)
+            .remove(KEY_ORIG_DND_FILTER)
+            .remove(KEY_ORIG_GAME_TEMP_CTRL)
             .apply()
     }
 
@@ -513,7 +639,6 @@ object SystemOptimizer {
             val rawCurrent = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
             if (rawCurrent != Int.MIN_VALUE && rawCurrent != 0) {
                 val absRaw = abs(rawCurrent.toLong())
-                // Standart HAL mikroamper (µA), bazı cihazlar miliamper (mA) döner
                 val ma = if (absRaw > 15_000L) absRaw / 1000f else absRaw.toFloat()
                 val volts = if (voltageMv in 2500..12000) voltageMv / 1000f else 3.85f
                 val w = (ma * volts) / 1000f
@@ -556,7 +681,6 @@ object SystemOptimizer {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val now = System.currentTimeMillis()
-            // Android resmi hız sınırına uyum: en fazla 12 saniyede bir sorgula
             if (now - lastHeadroomQueryMs >= 12_000L) {
                 lastHeadroomQueryMs = now
                 try {
@@ -687,7 +811,6 @@ object SystemOptimizer {
         fpsStaleCount = 0
         lastFpsFrameTimestampNs = newest
 
-        // Son 2 saniyelik pencerede gerçek kare aralıklarını al
         val windowStart = newest - 2_000_000_000L
         val recent = presentTimes.filter { it >= windowStart }
         if (recent.size < 3) return null
@@ -705,7 +828,6 @@ object SystemOptimizer {
         if (avgDt <= 0.0) return null
         val avgFps = (1000.0 / avgDt).roundToInt().coerceIn(1, 240)
 
-        // En yavaş karelerden %1 Low hesabı
         deltasMs.sortDescending()
         val worstCount = max(1, (deltasMs.size * 0.05).roundToInt())
         val worstAvgDt = deltasMs.take(worstCount).average()
@@ -798,6 +920,7 @@ object SystemOptimizer {
             .putBoolean("${p}_clean_bg", profile.cleanBackgroundApps)
             .putBoolean("${p}_blur_hu", profile.disableBlurAndHeadsUp)
             .putBoolean("${p}_fast_dns", profile.enableFastDns)
+            .putBoolean("${p}_samsung_gos", profile.disableSamsungGos)
             .putBoolean("${p}_auto_exit", profile.autoRestoreOnExit)
             .putBoolean("${p}_crosshair", profile.enableCrosshair)
             .putInt("${p}_crosshair_style", profile.crosshairStyle)
@@ -816,6 +939,7 @@ object SystemOptimizer {
             cleanBackgroundApps = prefs.getBoolean("${packageName}_clean_bg", true),
             disableBlurAndHeadsUp = prefs.getBoolean("${packageName}_blur_hu", true),
             enableFastDns = prefs.getBoolean("${packageName}_fast_dns", false),
+            disableSamsungGos = prefs.getBoolean("${packageName}_samsung_gos", false),
             autoRestoreOnExit = prefs.getBoolean("${packageName}_auto_exit", true),
             enableCrosshair = prefs.getBoolean("${packageName}_crosshair", false),
             crosshairStyle = prefs.getInt("${packageName}_crosshair_style", 0)
