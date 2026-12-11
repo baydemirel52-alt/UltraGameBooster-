@@ -11,9 +11,11 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,9 +25,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -33,14 +37,11 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,19 +64,50 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var monetizationManager: MonetizationManager
+    private val shizukuReadyFlow = MutableStateFlow(false)
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == 1001) {
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            shizukuReadyFlow.value = granted && SystemOptimizer.isShizukuReady()
+            val msg = if (granted) "Shizuku donanım yetkisi bağlandı!" else "Shizuku izni reddedildi."
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        shizukuReadyFlow.value = SystemOptimizer.isShizukuReady()
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        shizukuReadyFlow.value = false
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         SystemOptimizer.backupOriginalDisplay(this)
         SystemOptimizer.installCrashSafetyRestore(this)
         monetizationManager = MonetizationManager(this)
+
+        shizukuReadyFlow.value = SystemOptimizer.isShizukuReady()
+        try {
+            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
+            Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+        } catch (_: Exception) {
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -96,33 +129,97 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        shizukuReadyFlow.value = SystemOptimizer.isShizukuReady()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+            Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
+            Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
+        } catch (_: Exception) {
+        }
+    }
+
     @Composable
     fun UltraEngineMainScreen() {
         val scope = rememberCoroutineScope()
         val isProUnlocked by monetizationManager.isProUnlocked.collectAsState()
         val isDevMode by monetizationManager.isDevMode.collectAsState()
+        val shizukuReady by shizukuReadyFlow.collectAsState()
+
         var showDevDialog by remember { mutableStateOf(false) }
         var devCodeInput by remember { mutableStateOf("") }
-        var shizukuReady by remember { mutableStateOf(SystemOptimizer.isShizukuReady()) }
-        var installedGames by remember { mutableStateOf(emptyList<GameAppInfo>()) }
+
+        var installedApps by remember { mutableStateOf(emptyList<GameAppInfo>()) }
+        var showAllApps by remember { mutableStateOf(false) }
+        var gameListExpanded by remember { mutableStateOf(false) }
+        var searchQuery by remember { mutableStateOf("") }
         var selectedGame by remember { mutableStateOf<GameAppInfo?>(null) }
 
         var resolutionScale by remember { mutableFloatStateOf(1.0f) }
         var targetHz by remember { mutableIntStateOf(120) }
         var enableDnd by remember { mutableStateOf(true) }
         var lowLatencyWifi by remember { mutableStateOf(true) }
+        var fixedPerformanceMode by remember { mutableStateOf(false) }
+        var cleanBackgroundApps by remember { mutableStateOf(true) }
+        var disableBlurAndHeadsUp by remember { mutableStateOf(true) }
+        var enableFastDns by remember { mutableStateOf(false) }
+        var autoRestoreOnExit by remember { mutableStateOf(true) }
+        var enableCrosshair by remember { mutableStateOf(false) }
+        var crosshairStyle by remember { mutableIntStateOf(0) }
+
         var statusLog by remember { mutableStateOf("Motor hazır. Oyununuzu seçip optimizasyonu başlatın.") }
         var showShizukuWizard by remember { mutableStateOf(false) }
+        var isBusy by remember { mutableStateOf(false) }
+
+        // Anlık cihaz durumu (Standart modda da canlı çalışır)
+        var batteryInfo by remember { mutableStateOf(SystemOptimizer.getBatteryPowerInfo(this@MainActivity)) }
+        var ramInfo by remember { mutableStateOf(SystemOptimizer.getRamInfo(this@MainActivity)) }
+        var thermalInfo by remember { mutableStateOf(SystemOptimizer.getThermalSnapshot(this@MainActivity)) }
+
+        fun applyLoadedProfile(prof: GameProfile) {
+            resolutionScale = prof.resolutionScale
+            targetHz = prof.targetHz
+            enableDnd = prof.enableDnd
+            lowLatencyWifi = prof.lowLatencyWifi
+            fixedPerformanceMode = prof.fixedPerformanceMode
+            cleanBackgroundApps = prof.cleanBackgroundApps
+            disableBlurAndHeadsUp = prof.disableBlurAndHeadsUp
+            enableFastDns = prof.enableFastDns
+            autoRestoreOnExit = prof.autoRestoreOnExit
+            enableCrosshair = prof.enableCrosshair
+            crosshairStyle = prof.crosshairStyle
+        }
+
+        LaunchedEffect(showAllApps) {
+            val loaded = withContext(Dispatchers.IO) {
+                SystemOptimizer.getInstalledGames(this@MainActivity, includeAllLaunchable = showAllApps)
+            }
+            installedApps = loaded
+            if (selectedGame == null && loaded.isNotEmpty()) {
+                selectedGame = loaded.first()
+                applyLoadedProfile(SystemOptimizer.loadProfile(this@MainActivity, loaded.first().packageName))
+            }
+        }
 
         LaunchedEffect(Unit) {
-            installedGames = SystemOptimizer.getInstalledGames(this@MainActivity)
-            if (installedGames.isNotEmpty()) {
-                selectedGame = installedGames.first()
-                val prof = SystemOptimizer.loadProfile(this@MainActivity, installedGames.first().packageName)
-                resolutionScale = prof.resolutionScale
-                targetHz = prof.targetHz
-                enableDnd = prof.enableDnd
-                lowLatencyWifi = prof.lowLatencyWifi
+            while (true) {
+                batteryInfo = SystemOptimizer.getBatteryPowerInfo(this@MainActivity)
+                ramInfo = SystemOptimizer.getRamInfo(this@MainActivity)
+                thermalInfo = SystemOptimizer.getThermalSnapshot(this@MainActivity)
+                delay(4000)
+            }
+        }
+
+        val filteredApps = remember(installedApps, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isEmpty()) installedApps
+            else installedApps.filter {
+                it.name.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true)
             }
         }
 
@@ -130,18 +227,20 @@ class MainActivity : ComponentActivity() {
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xFF080B12))
-                .padding(16.dp)
+                .systemBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
+            // ÜST BAŞLIK
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "ULTRA GAME ENGINE",
                         color = Color(0xFF00E5FF),
-                        fontSize = 20.sp,
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
@@ -153,11 +252,16 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Button(
+                    enabled = !isBusy,
                     onClick = {
-                        val msg = SystemOptimizer.restoreOriginalSystemSettings(this@MainActivity)
-                        stopService(Intent(this@MainActivity, GameOverlayService::class.java))
-                        statusLog = msg
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                        isBusy = true
+                        scope.launch {
+                            stopService(Intent(this@MainActivity, GameOverlayService::class.java))
+                            val msg = SystemOptimizer.restoreOriginalSystemSettings(this@MainActivity)
+                            statusLog = msg
+                            isBusy = false
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
@@ -166,221 +270,328 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF121824)),
+            // CANLI CİHAZ TELEMETRİ ŞERİDİ
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
+                    .background(Color(0xFF101725), RoundedCornerShape(10.dp))
+                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (shizukuReady) "Shizuku Donanım Yetkisi Bağlı" else "Donanım Kilidini Aç (Shizuku Rehberi)",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
-                        TextButton(onClick = {
-                            shizukuReady = SystemOptimizer.isShizukuReady()
-                            showShizukuWizard = !showShizukuWizard
-                        }) {
-                            Text(if (showShizukuWizard) "Gizle" else "Kurulumu Gör", color = Color(0xFF00E5FF))
-                        }
-                    }
-
-                    if (showShizukuWizard) {
-                        Text(
-                            text = "Çözünürlük ölçekleme ve CPU sıcaklığı okuma için Rootsuz ADB yetkisi gerekir:\n" +
-                                    "1. Shizuku uygulamasını indirip açın.\n" +
-                                    "2. Geliştirici Seçenekleri -> Kablosuz Hata Ayıklama ile Shizuku'yu başlatın.\n" +
-                                    "3. 'Yetki Bağla' butonuna basıp Ultra Motoru ateşleyin.",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 12.sp
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api")))
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("1. Shizuku", fontSize = 11.sp)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    try {
-                                        startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-                                    } catch (_: Exception) {
-                                        startActivity(Intent(Settings.ACTION_SETTINGS))
-                                    }
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("2. Geliştirici", fontSize = 11.sp)
-                            }
-                            Button(
-                                onClick = {
-                                    try {
-                                        if (Shizuku.pingBinder()) {
-                                            Shizuku.requestPermission(1001)
-                                        } else {
-                                            Toast.makeText(this@MainActivity, "Önce Shizuku uygulamasını başlatın.", Toast.LENGTH_SHORT).show()
-                                        }
-                                    } catch (_: Exception) {}
-                                    shizukuReady = SystemOptimizer.isShizukuReady()
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("3. Yetki Bağla", fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
+                val ramAvailGb = String.format(java.util.Locale.US, "%.1f", ramInfo.availMb / 1024f)
+                val ramTotalGb = String.format(java.util.Locale.US, "%.1f", ramInfo.totalMb / 1024f)
+                Text("PİL: ${batteryInfo.tempC}°C", color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "TERMAL: ${thermalInfo.statusLabel}" + (thermalInfo.headroomPercent?.let { " (%$it)" } ?: ""),
+                    color = if (thermalInfo.statusCode >= 3) Color(0xFFFF5252) else Color(0xFF00E676),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text("RAM: $ramAvailGb/$ramTotalGb GB", color = Color(0xFFCBD5E1), fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1A142E)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, Color(0xFF7C4DFF), RoundedCornerShape(12.dp))
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .pointerInput(Unit) {
-                                detectTapGestures(onLongPress = { showDevDialog = true })
-                            }
-                    ) {
-                        Text(
-                            text = if (isDevMode) "ULTRA PRO AKTİF (GELİŞTİRİCİ)" else if (isProUnlocked) "ULTRA PRO AKTİF (${monetizationManager.getRemainingRewardMinutes()} dk)" else "ULTRA DONANIM AYARLARI KİLİTLİ",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp
-                        )
-                        Text(
-                            text = "Reklam izleyerek 3 saat ücretsiz açın veya Ömür Boyu Pro'ya geçin.",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 11.sp
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Button(
-                            onClick = {
-                                monetizationManager.showRewardedAdFor3Hours(this@MainActivity) {}
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text("Reklam (3s)", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                        Button(
-                            onClick = {
-                                monetizationManager.launchProPurchaseFlow(this@MainActivity)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C4DFF)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text("PRO Al", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
+            // KAYDIRILABİLİR ANA İÇERİK
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // SHIZUKU REHBER KARTI
                 item {
-                    Text("1. Optimize Edilecek Oyunu Seçin:", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-
-                items(installedGames.take(8)) { game ->
-                    val isSelected = selectedGame?.packageName == game.packageName
-                    Row(
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF121824)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(
-                                if (isSelected) Color(0xFF1E293B) else Color(0xFF121824),
-                                RoundedCornerShape(8.dp)
-                            )
-                            .border(
-                                1.dp,
-                                if (isSelected) Color(0xFF00E5FF) else Color.Transparent,
-                                RoundedCornerShape(8.dp)
-                            )
-                            .clickable {
-                                selectedGame = game
-                                val prof = SystemOptimizer.loadProfile(this@MainActivity, game.packageName)
-                                resolutionScale = prof.resolutionScale
-                                targetHz = prof.targetHz
-                                enableDnd = prof.enableDnd
-                                lowLatencyWifi = prof.lowLatencyWifi
-                            }
-                            .padding(10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
                     ) {
-                        Column {
-                            Text(game.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Text(game.packageName, color = Color(0xFF64748B), fontSize = 11.sp)
-                        }
-                        if (isSelected) {
-                            Text("SEÇİLİ", color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (shizukuReady) "Shizuku Donanım Yetkisi Bağlı" else "Donanım Kilidini Aç (Shizuku)",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                TextButton(onClick = {
+                                    shizukuReadyFlow.value = SystemOptimizer.isShizukuReady()
+                                    showShizukuWizard = !showShizukuWizard
+                                }) {
+                                    Text(if (showShizukuWizard) "Gizle" else "Kurulum", color = Color(0xFF00E5FF))
+                                }
+                            }
+
+                            if (showShizukuWizard) {
+                                Text(
+                                    text = "Gerçek FPS sayacı, oyun bazlı çözünürlük, CPU sıcaklığı ve arka plan temizliği için Rootsuz ADB gerekir:\n" +
+                                        "1. Shizuku uygulamasını indirip açın.\n" +
+                                        "2. Geliştirici Seçenekleri -> Kablosuz Hata Ayıklama ile Shizuku'yu başlatın.\n" +
+                                        "3. 'Yetki Bağla' butonuna basın.",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 12.sp
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api")))
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("1. Shizuku", fontSize = 11.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            try {
+                                                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                                            } catch (_: Exception) {
+                                                startActivity(Intent(Settings.ACTION_SETTINGS))
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("2. Geliştirici", fontSize = 11.sp)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            try {
+                                                if (Shizuku.pingBinder()) {
+                                                    if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                                                        shizukuReadyFlow.value = true
+                                                        Toast.makeText(this@MainActivity, "Shizuku zaten bağlı!", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        Shizuku.requestPermission(1001)
+                                                    }
+                                                } else {
+                                                    Toast.makeText(this@MainActivity, "Önce Shizuku uygulamasını başlatın.", Toast.LENGTH_SHORT).show()
+                                                }
+                                            } catch (_: Exception) {
+                                                Toast.makeText(this@MainActivity, "Shizuku bağlantısı kurulamadı.", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("3. Yetki Bağla", fontSize = 11.sp)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
+                // PRO & GİZLİ GELİŞTİRİCİ MODU KARTI (DOKUNULMADI)
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A142E)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, Color(0xFF7C4DFF), RoundedCornerShape(12.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(onLongPress = { showDevDialog = true })
+                                    }
+                            ) {
+                                Text(
+                                    text = if (isDevMode) "ULTRA PRO AKTİF (GELİŞTİRİCİ)" else if (isProUnlocked) "ULTRA PRO AKTİF (${monetizationManager.getRemainingRewardMinutes()} dk)" else "ULTRA DONANIM AYARLARI KİLİTLİ",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = "Reklam izleyerek 3 saat ücretsiz açın veya Ömür Boyu Pro'ya geçin.",
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = {
+                                        monetizationManager.showRewardedAdFor3Hours(this@MainActivity) {}
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Reklam (3s)", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                Button(
+                                    onClick = {
+                                        monetizationManager.launchProPurchaseFlow(this@MainActivity)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C4DFF)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text("PRO Al", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1. OYUN SEÇİMİ (SINIRSIZ + ARAMALI + TÜM UYGULAMALAR)
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF121824)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("1. Seçili Oyun", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text(
+                                        text = selectedGame?.name ?: "Oyun bulunamadı — aşağıdan seçin",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    selectedGame?.let {
+                                        Text(it.packageName, color = Color(0xFF64748B), fontSize = 11.sp)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { gameListExpanded = !gameListExpanded },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        if (gameListExpanded) "Listeyi Kapat" else "Değiştir (${installedApps.size})",
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+
+                            if (gameListExpanded || selectedGame == null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    placeholder = { Text("Oyun veya paket ara...", fontSize = 12.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Listede görünmeyen oyunlar için tüm uygulamalar:", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                    Switch(checked = showAllApps, onCheckedChange = { showAllApps = it })
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (gameListExpanded || selectedGame == null) {
+                    items(filteredApps, key = { it.packageName }) { game ->
+                        val isSelected = selectedGame?.packageName == game.packageName
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (isSelected) Color(0xFF1E293B) else Color(0xFF121824),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isSelected) Color(0xFF00E5FF) else Color.Transparent,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    selectedGame = game
+                                    applyLoadedProfile(SystemOptimizer.loadProfile(this@MainActivity, game.packageName))
+                                    gameListExpanded = false
+                                }
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(game.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text(game.packageName, color = Color(0xFF64748B), fontSize = 11.sp)
+                            }
+                            if (isSelected) {
+                                Text("SEÇİLİ", color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
+                // 2. STANDART OPTİMİZASYONLAR & OYUNCU ARAÇLARI
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = Color(0xFF121824)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
-                            Text("2. Standart Optimizasyonlar (Shizuku Gerekmez)", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Oyun İçi Rahatsız Etmeyin (Bildirim Kapat)", color = Color.White, fontSize = 12.sp)
-                                Switch(checked = enableDnd, onCheckedChange = {
+                            Text("2. Standart Optimizasyonlar & HUD Araçları", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Spacer(modifier = Modifier.height(4.dp))
+
+                            SettingSwitchRow(
+                                label = "Rahatsız Etmeyin (Bildirim Sustur)",
+                                checked = enableDnd,
+                                onCheckedChange = {
                                     val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                                    if (!nm.isNotificationPolicyAccessGranted) {
+                                    if (it && !nm.isNotificationPolicyAccessGranted) {
                                         startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                                     }
                                     enableDnd = it
-                                })
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Düşük Gecikmeli Wi-Fi Donanım Kilidi", color = Color.White, fontSize = 12.sp)
-                                Switch(checked = lowLatencyWifi, onCheckedChange = { lowLatencyWifi = it })
+                                }
+                            )
+
+                            SettingSwitchRow(
+                                label = "Düşük Gecikmeli Wi-Fi Donanım Kilidi",
+                                checked = lowLatencyWifi,
+                                onCheckedChange = { lowLatencyWifi = it }
+                            )
+
+                            SettingSwitchRow(
+                                label = "Oyun İçi Nişangah (Crosshair Overlay)",
+                                checked = enableCrosshair,
+                                onCheckedChange = { enableCrosshair = it }
+                            )
+
+                            if (enableCrosshair) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(0 to "Artı", 1 to "Nokta", 2 to "Halka").forEach { (id, title) ->
+                                        FilterChip(
+                                            selected = crosshairStyle == id,
+                                            onClick = { crosshairStyle = id },
+                                            label = { Text(title, fontSize = 11.sp) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
+                // 3. ULTRA DONANIM MOTORU (SHIZUKU)
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = Color(0xFF121824)),
@@ -388,10 +599,23 @@ class MainActivity : ComponentActivity() {
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             val scalePercent = (resolutionScale * 100f).roundToInt()
-                            Text("3. Ultra Donanım Motoru (Android Game API & Shizuku)", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text(
+                                text = "3. Ultra Donanım Motoru (Shizuku)",
+                                color = Color(0xFF00E5FF),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            if (!shizukuReady) {
+                                Text(
+                                    text = "Bu bölümdeki donanım ayarları Shizuku bağlandığında devreye girer.",
+                                    color = Color(0xFFFFB300),
+                                    fontSize = 11.sp
+                                )
+                            }
+
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Çözünürlük Ölçekleme: %$scalePercent (GPU Yükünü Düşürür)",
+                                text = "Oyun Render Ölçekleme: %$scalePercent (GPU Yükünü Düşürür)",
                                 color = Color.White,
                                 fontSize = 12.sp
                             )
@@ -402,7 +626,7 @@ class MainActivity : ComponentActivity() {
                                 steps = 5
                             )
 
-                            Text("Hedef Ekran Yenileme Hızı (Hz Sabitleme):", color = Color.White, fontSize = 12.sp)
+                            Text("Hedef Ekran Hz & FPS Tavanı:", color = Color.White, fontSize = 12.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf(60, 90, 120).forEach { hz ->
                                     FilterChip(
@@ -412,10 +636,64 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             }
+
+                            Spacer(modifier = Modifier.height(4.dp))
+
+                            SettingSwitchRow(
+                                label = "Gerçek Arka Plan RAM Temizliği (am kill-all)",
+                                checked = cleanBackgroundApps,
+                                onCheckedChange = { cleanBackgroundApps = it }
+                            )
+
+                            SettingSwitchRow(
+                                label = "Sabit Performans Modu (Frekans Koruması)",
+                                checked = fixedPerformanceMode,
+                                onCheckedChange = { fixedPerformanceMode = it }
+                            )
+
+                            SettingSwitchRow(
+                                label = "GPU Blur & Açılır Bildirim Şeridini Kapat",
+                                checked = disableBlurAndHeadsUp,
+                                onCheckedChange = { disableBlurAndHeadsUp = it }
+                            )
+
+                            SettingSwitchRow(
+                                label = "Hızlı Özel DNS (Cloudflare 1.1.1.1)",
+                                checked = enableFastDns,
+                                onCheckedChange = { enableFastDns = it }
+                            )
+
+                            SettingSwitchRow(
+                                label = "Oyundan Çıkınca Otomatik Sıfırla",
+                                checked = autoRestoreOnExit,
+                                onCheckedChange = { autoRestoreOnExit = it }
+                            )
+
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            OutlinedButton(
+                                enabled = shizukuReady && selectedGame != null && !isBusy,
+                                onClick = {
+                                    val pkg = selectedGame?.packageName ?: return@OutlinedButton
+                                    isBusy = true
+                                    statusLog = "'${selectedGame?.name}' için önbellek ve ART derleme yapılıyor (10-30 sn sürebilir)..."
+                                    scope.launch {
+                                        statusLog = SystemOptimizer.prepareGameMaintenance(pkg)
+                                        isBusy = false
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (isBusy) "İşlem Yapılıyor..." else "Oyunu Hazırla (Tek Seferlik ART + Önbellek)",
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
                 }
 
+                // DURUM LOGU & GİZLİLİK POLİTİKASI
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -439,16 +717,20 @@ class MainActivity : ComponentActivity() {
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            // MOTORU ATEŞLE BUTONU
             Button(
+                enabled = !isBusy,
                 onClick = {
                     if (!Settings.canDrawOverlays(this@MainActivity)) {
-                        Toast.makeText(this@MainActivity, "HUD göstergesi için 'Üstte Göster' izni verin.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "HUD ve Nişangah için 'Üstte Göster' izni verin.", Toast.LENGTH_LONG).show()
                         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                         return@Button
                     }
 
-                    if (resolutionScale < 0.99f && !monetizationManager.checkAccessStatus()) {
-                        Toast.makeText(this@MainActivity, "Donanım ölçekleme için yukarıdan 1 kısa reklam izleyin veya Pro'ya geçin!", Toast.LENGTH_LONG).show()
+                    // Shizuku bağlı değilken boşuna PRO/reklam kilidine sokma
+                    val needsProHardware = shizukuReady && (resolutionScale < 0.99f || fixedPerformanceMode)
+                    if (needsProHardware && !monetizationManager.checkAccessStatus()) {
+                        Toast.makeText(this@MainActivity, "Donanım ölçekleme/performans için yukarıdan 1 kısa reklam izleyin veya Pro'ya geçin!", Toast.LENGTH_LONG).show()
                         return@Button
                     }
 
@@ -458,21 +740,33 @@ class MainActivity : ComponentActivity() {
                         resolutionScale = resolutionScale,
                         targetHz = targetHz,
                         enableDnd = enableDnd,
-                        lowLatencyWifi = lowLatencyWifi
+                        lowLatencyWifi = lowLatencyWifi,
+                        fixedPerformanceMode = fixedPerformanceMode,
+                        cleanBackgroundApps = cleanBackgroundApps,
+                        disableBlurAndHeadsUp = disableBlurAndHeadsUp,
+                        enableFastDns = enableFastDns,
+                        autoRestoreOnExit = autoRestoreOnExit,
+                        enableCrosshair = enableCrosshair,
+                        crosshairStyle = crosshairStyle
                     )
                     if (pkg.isNotEmpty()) {
                         SystemOptimizer.saveProfile(this@MainActivity, profile)
                     }
 
-                    val hudIntent = Intent(this@MainActivity, GameOverlayService::class.java)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(hudIntent)
-                    } else {
-                        startService(hudIntent)
+                    val hudIntent = Intent(this@MainActivity, GameOverlayService::class.java).apply {
+                        putExtra(GameOverlayService.EXTRA_TARGET_PKG, pkg)
+                        putExtra(GameOverlayService.EXTRA_LOW_LATENCY_WIFI, lowLatencyWifi)
+                        putExtra(GameOverlayService.EXTRA_AUTO_RESTORE, autoRestoreOnExit)
+                        putExtra(GameOverlayService.EXTRA_ENABLE_CROSSHAIR, enableCrosshair)
+                        putExtra(GameOverlayService.EXTRA_CROSSHAIR_STYLE, crosshairStyle)
+                        putExtra(GameOverlayService.EXTRA_FIXED_PERF_ACTIVE, shizukuReady && fixedPerformanceMode)
                     }
+                    startForegroundService(hudIntent)
 
+                    isBusy = true
                     scope.launch {
                         statusLog = SystemOptimizer.applyOptimizationProfile(this@MainActivity, profile)
+                        isBusy = false
                         if (pkg.isNotEmpty()) {
                             val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
                             if (launchIntent != null) {
@@ -487,14 +781,14 @@ class MainActivity : ComponentActivity() {
                     .height(50.dp)
             ) {
                 Text(
-                    text = "MOTORU ATEŞLE & OYUNU BAŞLAT",
+                    text = if (isBusy) "UYGULANIYOR..." else "MOTORU ATEŞLE & OYUNU BAŞLAT",
                     color = Color.Black,
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 14.sp
                 )
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             if (!isDevMode) {
                 AndroidView(
@@ -509,6 +803,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
+            // GİZLİ GELİŞTİRİCİ MODU DİALOGU (DOKUNULMADI)
             if (showDevDialog) {
                 AlertDialog(
                     onDismissRequest = { showDevDialog = false },
@@ -540,6 +835,22 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    @Composable
+    private fun SettingSwitchRow(
+        label: String,
+        checked: Boolean,
+        onCheckedChange: (Boolean) -> Unit
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(label, color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            Switch(checked = checked, onCheckedChange = onCheckedChange)
         }
     }
 }
