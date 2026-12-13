@@ -165,7 +165,6 @@ class MainActivity : ComponentActivity() {
         var targetHz by remember { mutableIntStateOf(120) }
         var enableDnd by remember { mutableStateOf(true) }
         var lowLatencyWifi by remember { mutableStateOf(true) }
-        var fixedPerformanceMode by remember { mutableStateOf(false) }
         var cleanBackgroundApps by remember { mutableStateOf(true) }
         var disableBlurAndHeadsUp by remember { mutableStateOf(true) }
         var enableFastDns by remember { mutableStateOf(false) }
@@ -188,7 +187,6 @@ class MainActivity : ComponentActivity() {
             targetHz = prof.targetHz
             enableDnd = prof.enableDnd
             lowLatencyWifi = prof.lowLatencyWifi
-            fixedPerformanceMode = prof.fixedPerformanceMode
             cleanBackgroundApps = prof.cleanBackgroundApps
             disableBlurAndHeadsUp = prof.disableBlurAndHeadsUp
             enableFastDns = prof.enableFastDns
@@ -333,7 +331,7 @@ class MainActivity : ComponentActivity() {
 
                             if (showShizukuWizard) {
                                 Text(
-                                    text = "Gerçek FPS sayacı, oyun bazlı çözünürlük, CPU sıcaklığı, arka plan temizliği ve GOS kontrolü için Rootsuz ADB gerekir:\n" +
+                                    text = "Oyun bazlı çözünürlük, CPU sıcaklığı, arka plan temizliği ve GOS kontrolü için Rootsuz ADB gerekir:\n" +
                                         "1. Shizuku uygulamasını indirip açın.\n" +
                                         "2. Geliştirici Seçenekleri -> Kablosuz Hata Ayıklama ile Shizuku'yu başlatın.\n" +
                                         "3. 'Yetki Bağla' butonuna basın.",
@@ -602,6 +600,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             val scalePercent = (resolutionScale * 100f).roundToInt()
+                            val scaleHint = if (scalePercent >= 100) "Orijinal Çözünürlük" else "GPU Yükünü Düşürür"
                             Text(
                                 text = "3. Ultra Donanım Motoru (Shizuku)",
                                 color = Color(0xFF00E5FF),
@@ -618,7 +617,7 @@ class MainActivity : ComponentActivity() {
 
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Oyun Render Ölçekleme: %$scalePercent (GPU Yükünü Düşürür)",
+                                text = "Oyun Render Ölçekleme: %$scalePercent ($scaleHint)",
                                 color = Color.White,
                                 fontSize = 12.sp
                             )
@@ -649,12 +648,6 @@ class MainActivity : ComponentActivity() {
                             )
 
                             SettingSwitchRow(
-                                label = "Sabit Performans Modu (Frekans Koruması)",
-                                checked = fixedPerformanceMode,
-                                onCheckedChange = { fixedPerformanceMode = it }
-                            )
-
-                            SettingSwitchRow(
                                 label = "GPU Blur & Açılır Bildirim Şeridini Kapat",
                                 checked = disableBlurAndHeadsUp,
                                 onCheckedChange = { disableBlurAndHeadsUp = it }
@@ -674,7 +667,7 @@ class MainActivity : ComponentActivity() {
                                 )
                                 if (disableSamsungGos) {
                                     Text(
-                                        text = "Sadece GOS/SmartFPS kapatılır (Bypass Charging çalışır). Donanım termal limiti (SSRM) root olmadan kapanmaz. Acil Sıfırla ile geri açılır.",
+                                        text = "Sadece GOS/SmartFPS kapatılır (Bypass Charging çalışır). Donanım termal limiti (SSRM) root olmadan kapanmaz. Çıkışta veya Acil Sıfırla ile geri açılır.",
                                         color = Color(0xFF94A3B8),
                                         fontSize = 10.5.sp
                                     )
@@ -745,9 +738,9 @@ class MainActivity : ComponentActivity() {
                         return@Button
                     }
 
-                    val needsProHardware = shizukuReady && (resolutionScale < 0.99f || fixedPerformanceMode)
+                    val needsProHardware = shizukuReady && resolutionScale < 0.99f
                     if (needsProHardware && !monetizationManager.checkAccessStatus()) {
-                        Toast.makeText(this@MainActivity, "Donanım ölçekleme/performans için yukarıdan 1 kısa reklam izleyin veya Pro'ya geçin!", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "Donanım ölçekleme için yukarıdan 1 kısa reklam izleyin veya Pro'ya geçin!", Toast.LENGTH_LONG).show()
                         return@Button
                     }
 
@@ -758,7 +751,6 @@ class MainActivity : ComponentActivity() {
                         targetHz = targetHz,
                         enableDnd = enableDnd,
                         lowLatencyWifi = lowLatencyWifi,
-                        fixedPerformanceMode = fixedPerformanceMode,
                         cleanBackgroundApps = cleanBackgroundApps,
                         disableBlurAndHeadsUp = disableBlurAndHeadsUp,
                         enableFastDns = enableFastDns,
@@ -777,7 +769,6 @@ class MainActivity : ComponentActivity() {
                         putExtra(GameOverlayService.EXTRA_AUTO_RESTORE, autoRestoreOnExit)
                         putExtra(GameOverlayService.EXTRA_ENABLE_CROSSHAIR, enableCrosshair)
                         putExtra(GameOverlayService.EXTRA_CROSSHAIR_STYLE, crosshairStyle)
-                        putExtra(GameOverlayService.EXTRA_FIXED_PERF_ACTIVE, shizukuReady && fixedPerformanceMode)
                     }
                     startForegroundService(hudIntent)
 
