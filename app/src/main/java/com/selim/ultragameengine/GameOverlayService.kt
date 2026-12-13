@@ -53,14 +53,8 @@ class GameOverlayService : Service() {
         const val EXTRA_ENABLE_CROSSHAIR = "extra_enable_crosshair"
         const val EXTRA_CROSSHAIR_STYLE = "extra_crosshair_style"
 
-        // Oyun içi geçici sistem pencereleri (yanlışlıkla çıkış sayılmaz)
-        private val TRANSIENT_SYSTEM_PKGS = setOf(
-            "com.android.permissioncontroller",
-            "com.google.android.permissioncontroller",
-            "com.google.android.gms",
-            "com.google.android.play.games",
-            "com.samsung.android.game.gametools"
-        )
+        // Oyun bu kadar ölçümde üst üste kapalı görünürse ayarlar geri alınır (~10 sn)
+        private const val CLOSED_POLLS_BEFORE_RESET = 3
     }
 
     private var windowManager: WindowManager? = null
@@ -326,7 +320,10 @@ class GameOverlayService : Service() {
         telemetryJob = serviceScope.launch {
             var tick = 0
             var gameSeenInForeground = false
-            var outsideGameStreak = 0
+            var closedStreak = 0
+            // Bir sinyale ancak oyun açıkken çalıştığını gördükten sonra güven
+            var trustProcess = false
+            var trustScreen = false
 
             while (isActive) {
                 val shizukuOn = SystemOptimizer.isShizukuReady()
@@ -350,24 +347,26 @@ class GameOverlayService : Service() {
 
                 renderHud()
 
-                // Oyundan Çıkınca Otomatik Sıfırlama (sadece aktifse sorgu atar, ~6 sn içinde sıfırlar)
+                // Oyun KAPANINCA otomatik sıfırlama (başka uygulamaya kısa geçişte sıfırlamaz)
                 if (autoRestoreOnExit && shizukuOn && targetPkg.isNotEmpty()) {
-                    val fgPkg = withContext(Dispatchers.IO) { SystemOptimizer.getForegroundPackage() }
-                    if (fgPkg != null) {
-                        if (fgPkg == targetPkg) {
-                            gameSeenInForeground = true
-                            outsideGameStreak = 0
-                        } else if (gameSeenInForeground && fgPkg !in TRANSIENT_SYSTEM_PKGS) {
-                            outsideGameStreak++
-                            if (outsideGameStreak >= 2) {
-                                withContext(Dispatchers.IO) {
+                    if (!gameSeenInForeground) {
+                        val fgPkg = withContext(Dispatchers.IO) { SystemOptimizer.getForegroundPackage() }
+                        gameSeenInForeground = fgPkg == targetPkg
+                    }
+                    if (gameSeenInForeground) {
+                        val state = withContext(Dispatchers.IO) { SystemOptimizer.getGameState(targetPkg) }
+                        if (state != null) {
+                            if (state.processAlive) trustProcess = true
+                            if (state.hasScreen) trustScreen = true
+                            val closed = (trustProcess && !state.processAlive) ||
+                                (trustScreen && !state.hasScreen)
+                            closedStreak = if (closed) closedStreak + 1 else 0
+
+                            if (closedStreak >= CLOSED_POLLS_BEFORE_RESET) {
+                                val result = withContext(Dispatchers.IO) {
                                     SystemOptimizer.restoreOriginalSystemSettingsSync(this@GameOverlayService)
                                 }
-                                Toast.makeText(
-                                    applicationContext,
-                                    "Oyundan çıkıldı, tüm ayarlar otomatik sıfırlandı.",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                Toast.makeText(applicationContext, "Oyun kapandı. $result", Toast.LENGTH_LONG).show()
                                 stopSelf()
                                 break
                             }

@@ -180,7 +180,7 @@ class MainActivity : ComponentActivity() {
         var selectedGame by remember { mutableStateOf<GameAppInfo?>(null) }
 
         var resolutionScale by remember { mutableFloatStateOf(1.0f) }
-        var targetHz by remember { mutableIntStateOf(120) }
+        var targetHz by remember { mutableIntStateOf(0) }
         var enableDnd by remember { mutableStateOf(true) }
         var lowLatencyWifi by remember { mutableStateOf(true) }
         var cleanBackgroundApps by remember { mutableStateOf(true) }
@@ -660,14 +660,14 @@ class MainActivity : ComponentActivity() {
                                 enabled = shizukuReady
                             )
 
-                            Text("Hedef Ekran Hz & FPS Tavanı:", color = labelColor, fontSize = 12.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf(60, 90, 120).forEach { hz ->
+                            Text("Ekran Hz & FPS Tavanı (Dokunma = telefonun ayarı):", color = labelColor, fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(0 to "Dokunma", 60 to "60 Hz", 90 to "90 Hz", 120 to "120 Hz").forEach { (hz, title) ->
                                     FilterChip(
                                         selected = shizukuReady && targetHz == hz,
                                         enabled = shizukuReady,
                                         onClick = { targetHz = hz },
-                                        label = { Text("$hz Hz") }
+                                        label = { Text(title, fontSize = 12.sp) }
                                     )
                                 }
                             }
@@ -704,7 +704,7 @@ class MainActivity : ComponentActivity() {
                                 )
                                 if (shizukuReady && disableSamsungGos) {
                                     Text(
-                                        text = "Sadece GOS/SmartFPS kapatılır (Bypass Charging çalışır). Donanım termal limiti (SSRM) root olmadan kapanmaz. Çıkışta veya Acil Sıfırla ile geri açılır.",
+                                        text = "Sadece GOS/SmartFPS kapatılır (Bypass Charging çalışır). Donanım termal limiti (SSRM) root olmadan kapanmaz. Oyun kapanınca veya Acil Sıfırla ile geri açılır.",
                                         color = Color(0xFF94A3B8),
                                         fontSize = 10.5.sp
                                     )
@@ -712,7 +712,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             SettingSwitchRow(
-                                label = "Oyundan Çıkınca Otomatik Sıfırla",
+                                label = "Oyun Kapanınca Otomatik Sıfırla",
                                 checked = shizukuReady && autoRestoreOnExit,
                                 enabled = shizukuReady,
                                 onCheckedChange = { autoRestoreOnExit = it }
@@ -725,7 +725,7 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     val pkg = selectedGame?.packageName ?: return@OutlinedButton
                                     isBusy = true
-                                    statusLog = "'${selectedGame?.name}' için önbellek ve ART derleme yapılıyor (10-30 sn sürebilir)..."
+                                    statusLog = "'${selectedGame?.name}' için ART derleme yapılıyor (10-30 sn sürebilir)..."
                                     scope.launch {
                                         statusLog = SystemOptimizer.prepareGameMaintenance(pkg)
                                         isBusy = false
@@ -734,7 +734,7 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = if (isBusy) "İşlem Yapılıyor..." else "Oyunu Hazırla (Tek Seferlik ART + Önbellek)",
+                                    text = if (isBusy) "İşlem Yapılıyor..." else "Oyunu Hazırla (Tek Seferlik ART Derleme)",
                                     fontSize = 12.sp
                                 )
                             }
