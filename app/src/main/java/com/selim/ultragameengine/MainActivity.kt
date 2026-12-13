@@ -70,6 +70,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import java.util.Locale
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -92,6 +93,23 @@ class MainActivity : ComponentActivity() {
 
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
         shizukuReadyFlow.value = false
+    }
+
+    private fun requestShizukuAccess() {
+        try {
+            if (Shizuku.pingBinder()) {
+                if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                    shizukuReadyFlow.value = true
+                    Toast.makeText(this, "Shizuku zaten bağlı!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Shizuku.requestPermission(1001)
+                }
+            } else {
+                Toast.makeText(this, "Önce Shizuku uygulamasını başlatın.", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(this, "Shizuku bağlantısı kurulamadı.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -282,8 +300,8 @@ class MainActivity : ComponentActivity() {
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val ramAvailGb = String.format(java.util.Locale.US, "%.1f", ramInfo.availMb / 1024f)
-                val ramTotalGb = String.format(java.util.Locale.US, "%.1f", ramInfo.totalMb / 1024f)
+                val ramAvailGb = String.format(Locale.US, "%.1f", ramInfo.availMb / 1024f)
+                val ramTotalGb = String.format(Locale.US, "%.1f", ramInfo.totalMb / 1024f)
                 Text("PİL: ${batteryInfo.tempC}°C", color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 Text(
                     "TERMAL: ${thermalInfo.statusLabel}" + (thermalInfo.headroomPercent?.let { " (%$it)" } ?: ""),
@@ -363,22 +381,7 @@ class MainActivity : ComponentActivity() {
                                         Text("2. Geliştirici", fontSize = 11.sp)
                                     }
                                     Button(
-                                        onClick = {
-                                            try {
-                                                if (Shizuku.pingBinder()) {
-                                                    if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                                                        shizukuReadyFlow.value = true
-                                                        Toast.makeText(this@MainActivity, "Shizuku zaten bağlı!", Toast.LENGTH_SHORT).show()
-                                                    } else {
-                                                        Shizuku.requestPermission(1001)
-                                                    }
-                                                } else {
-                                                    Toast.makeText(this@MainActivity, "Önce Shizuku uygulamasını başlatın.", Toast.LENGTH_SHORT).show()
-                                                }
-                                            } catch (_: Exception) {
-                                                Toast.makeText(this@MainActivity, "Shizuku bağlantısı kurulamadı.", Toast.LENGTH_SHORT).show()
-                                            }
-                                        },
+                                        onClick = { requestShizukuAccess() },
                                         modifier = Modifier.weight(1f),
                                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                                     ) {
@@ -592,24 +595,52 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 3. ULTRA DONANIM MOTORU (SHIZUKU)
+                // 3. ULTRA DONANIM MOTORU (SHIZUKU YETKİSİ YOKSA TAMAMEN KİLİTLİ)
                 item {
+                    val labelColor = if (shizukuReady) Color.White else Color(0xFF475569)
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF121824)),
-                        modifier = Modifier.fillMaxWidth()
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (shizukuReady) Color(0xFF121824) else Color(0xFF0E131D)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                if (shizukuReady) Color(0xFF1E293B) else Color(0xFF332A14),
+                                RoundedCornerShape(12.dp)
+                            )
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             val scalePercent = (resolutionScale * 100f).roundToInt()
                             val scaleHint = if (scalePercent >= 100) "Orijinal Çözünürlük" else "GPU Yükünü Düşürür"
-                            Text(
-                                text = "3. Ultra Donanım Motoru (Shizuku)",
-                                color = Color(0xFF00E5FF),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
-                            if (!shizukuReady) {
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    text = "Bu bölümdeki donanım ayarları Shizuku bağlandığında devreye girer.",
+                                    text = if (shizukuReady) "3. Ultra Donanım Motoru (Shizuku)" else "3. Ultra Donanım Motoru (KİLİTLİ)",
+                                    color = if (shizukuReady) Color(0xFF00E5FF) else Color(0xFFFFB300),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (!shizukuReady) {
+                                    Button(
+                                        onClick = { requestShizukuAccess() },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFB300)),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("Yetki Ver", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+
+                            if (!shizukuReady) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Shizuku yetkisi olmadan bu bölümdeki hiçbir donanım ayarı çalışmaz ve kilitlidir.",
                                     color = Color(0xFFFFB300),
                                     fontSize = 11.sp
                                 )
@@ -618,21 +649,23 @@ class MainActivity : ComponentActivity() {
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
                                 text = "Oyun Render Ölçekleme: %$scalePercent ($scaleHint)",
-                                color = Color.White,
+                                color = labelColor,
                                 fontSize = 12.sp
                             )
                             Slider(
                                 value = resolutionScale,
                                 onValueChange = { resolutionScale = it },
                                 valueRange = 0.70f..1.0f,
-                                steps = 5
+                                steps = 5,
+                                enabled = shizukuReady
                             )
 
-                            Text("Hedef Ekran Hz & FPS Tavanı:", color = Color.White, fontSize = 12.sp)
+                            Text("Hedef Ekran Hz & FPS Tavanı:", color = labelColor, fontSize = 12.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf(60, 90, 120).forEach { hz ->
                                     FilterChip(
-                                        selected = targetHz == hz,
+                                        selected = shizukuReady && targetHz == hz,
+                                        enabled = shizukuReady,
                                         onClick = { targetHz = hz },
                                         label = { Text("$hz Hz") }
                                     )
@@ -643,29 +676,33 @@ class MainActivity : ComponentActivity() {
 
                             SettingSwitchRow(
                                 label = "Gerçek Arka Plan RAM Temizliği (am kill-all)",
-                                checked = cleanBackgroundApps,
+                                checked = shizukuReady && cleanBackgroundApps,
+                                enabled = shizukuReady,
                                 onCheckedChange = { cleanBackgroundApps = it }
                             )
 
                             SettingSwitchRow(
                                 label = "GPU Blur & Açılır Bildirim Şeridini Kapat",
-                                checked = disableBlurAndHeadsUp,
+                                checked = shizukuReady && disableBlurAndHeadsUp,
+                                enabled = shizukuReady,
                                 onCheckedChange = { disableBlurAndHeadsUp = it }
                             )
 
                             SettingSwitchRow(
                                 label = "Hızlı Özel DNS (Cloudflare 1.1.1.1)",
-                                checked = enableFastDns,
+                                checked = shizukuReady && enableFastDns,
+                                enabled = shizukuReady,
                                 onCheckedChange = { enableFastDns = it }
                             )
 
                             if (isSamsung) {
                                 SettingSwitchRow(
                                     label = "Samsung GOS Kapat (Game Booster Korunur)",
-                                    checked = disableSamsungGos,
+                                    checked = shizukuReady && disableSamsungGos,
+                                    enabled = shizukuReady,
                                     onCheckedChange = { disableSamsungGos = it }
                                 )
-                                if (disableSamsungGos) {
+                                if (shizukuReady && disableSamsungGos) {
                                     Text(
                                         text = "Sadece GOS/SmartFPS kapatılır (Bypass Charging çalışır). Donanım termal limiti (SSRM) root olmadan kapanmaz. Çıkışta veya Acil Sıfırla ile geri açılır.",
                                         color = Color(0xFF94A3B8),
@@ -676,7 +713,8 @@ class MainActivity : ComponentActivity() {
 
                             SettingSwitchRow(
                                 label = "Oyundan Çıkınca Otomatik Sıfırla",
-                                checked = autoRestoreOnExit,
+                                checked = shizukuReady && autoRestoreOnExit,
+                                enabled = shizukuReady,
                                 onCheckedChange = { autoRestoreOnExit = it }
                             )
 
@@ -766,7 +804,7 @@ class MainActivity : ComponentActivity() {
                     val hudIntent = Intent(this@MainActivity, GameOverlayService::class.java).apply {
                         putExtra(GameOverlayService.EXTRA_TARGET_PKG, pkg)
                         putExtra(GameOverlayService.EXTRA_LOW_LATENCY_WIFI, lowLatencyWifi)
-                        putExtra(GameOverlayService.EXTRA_AUTO_RESTORE, autoRestoreOnExit)
+                        putExtra(GameOverlayService.EXTRA_AUTO_RESTORE, shizukuReady && autoRestoreOnExit)
                         putExtra(GameOverlayService.EXTRA_ENABLE_CROSSHAIR, enableCrosshair)
                         putExtra(GameOverlayService.EXTRA_CROSSHAIR_STYLE, crosshairStyle)
                     }
@@ -851,6 +889,7 @@ class MainActivity : ComponentActivity() {
     private fun SettingSwitchRow(
         label: String,
         checked: Boolean,
+        enabled: Boolean = true,
         onCheckedChange: (Boolean) -> Unit
     ) {
         Row(
@@ -858,8 +897,17 @@ class MainActivity : ComponentActivity() {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(label, color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            Switch(checked = checked, onCheckedChange = onCheckedChange)
+            Text(
+                text = label,
+                color = if (enabled) Color.White else Color(0xFF475569),
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = checked,
+                enabled = enabled,
+                onCheckedChange = onCheckedChange
+            )
         }
     }
 }
