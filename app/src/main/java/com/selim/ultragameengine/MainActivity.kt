@@ -663,6 +663,13 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
+                            if (shizukuReady && isSamsung && scalePercent < 100) {
+                                Text(
+                                    text = "Samsung notu: Game Booster içindeki 'Ekran çözünürlüğü' tiki açıksa bu ayarı ezebilir; önce o tiki kapatın.",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 10.5.sp
+                                )
+                            }
 
                             Text("Ekran Hz & FPS Tavanı (Dokunma = telefonun ayarı):", color = labelColor, fontSize = 12.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -805,21 +812,22 @@ class MainActivity : ComponentActivity() {
                         SystemOptimizer.saveProfile(this@MainActivity, profile)
                     }
 
-                    val hudIntent = Intent(this@MainActivity, GameOverlayService::class.java).apply {
-                        putExtra(GameOverlayService.EXTRA_TARGET_PKG, pkg)
-                        putExtra(GameOverlayService.EXTRA_LOW_LATENCY_WIFI, lowLatencyWifi)
-                        putExtra(GameOverlayService.EXTRA_AUTO_RESTORE, shizukuReady && autoRestoreOnExit)
-                        putExtra(GameOverlayService.EXTRA_ENABLE_CROSSHAIR, enableCrosshair)
-                        putExtra(GameOverlayService.EXTRA_CROSSHAIR_STYLE, crosshairStyle)
-                    }
-                    startForegroundService(hudIntent)
-
                     isBusy = true
                     scope.launch {
                         statusLog = SystemOptimizer.applyOptimizationProfile(this@MainActivity, profile)
+                        val hudIntent = Intent(this@MainActivity, GameOverlayService::class.java).apply {
+                            putExtra(GameOverlayService.EXTRA_TARGET_PKG, pkg)
+                            putExtra(GameOverlayService.EXTRA_LOW_LATENCY_WIFI, lowLatencyWifi)
+                            putExtra(GameOverlayService.EXTRA_AUTO_RESTORE, shizukuReady && autoRestoreOnExit)
+                            putExtra(GameOverlayService.EXTRA_ENABLE_CROSSHAIR, enableCrosshair)
+                            putExtra(GameOverlayService.EXTRA_CROSSHAIR_STYLE, crosshairStyle)
+                        }
+                        startForegroundService(hudIntent)
                         isBusy = false
                         if (pkg.isNotEmpty()) {
-                            val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+                            val launchIntent = packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
                             if (launchIntent != null) {
                                 startActivity(launchIntent)
                             }
