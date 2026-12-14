@@ -14,10 +14,12 @@ import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.lang.reflect.Method
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -87,6 +89,7 @@ object SystemOptimizer {
     private const val KEY_IS_MODIFIED = "is_display_modified"
     private const val KEY_USED_WM_SIZE = "used_wm_size"
     private const val KEY_LAST_GAME_PKG = "last_game_pkg"
+    private const val KEY_APPLIED_SCALE_PREFIX = "applied_scale_"
     private const val KEY_ORIG_DND_FILTER = "orig_dnd_filter"
     private const val KEY_DND_CHANGED = "dnd_changed"
     private const val KEY_MODIFIED_BLUR = "modified_blur"
@@ -96,6 +99,13 @@ object SystemOptimizer {
 
     // Değiştirdiğimiz sistem ayarları. backupKey yalnızca ayara dokunduysak kayıtlıdır.
     private data class SystemSetting(val namespace: String, val key: String, val backupKey: String)
+
+    private data class GameApiSnapshot(
+        val currentMode: String?,
+        val downscale: String?,
+        val rawModes: String,
+        val rawConfigs: String
+    )
 
     private val PEAK_HZ = SystemSetting("system", "peak_refresh_rate", "orig_peak_hz")
     private val MIN_HZ = SystemSetting("system", "min_refresh_rate", "orig_min_hz")
@@ -120,6 +130,8 @@ object SystemOptimizer {
     private val USER_PKG_REGEX = Regex("\\bu\\d+\\s+([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)/")
     private val RESUMED_PKG_REGEX = Regex("([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)/")
     private val THERMAL_SERVICE_CPU_REGEX = Regex("Temperature\\{mValue=([0-9.]+),\\s*mType=0\\b")
+    private val CURRENT_MODE_REGEX = Regex("current\\s+mode\\s*[:=]\\s*([a-zA-Z0-9_]+)", RegexOption.IGNORE_CASE)
+    private val DOWNSCALE_VALUE_REGEX = Regex("(?:downscaleFactor|downscale|scaling)\\s*[:=]\\s*([0-9.]+|disable)", RegexOption.IGNORE_CASE)
 
     @Volatile
     private var cachedCpuZonePaths: List<String>? = null
@@ -213,6 +225,23 @@ object SystemOptimizer {
 
     fun runShizukuCommand(cmd: String, timeoutMs: Long = 4000L): String {
         return runShizukuExec(cmd, timeoutMs).output
+    }
+
+    private fun readGameApiSnapshot(packageName: String): GameApiSnapshot {
+        val modesOut = runShizukuCommand("cmd game list-modes $packageName", timeoutMs = 2000L)
+        val configsOut = runShizukuCommand("cmd game list-configs $packageName", timeoutMs = 2000L)
+        val currentMode = CURRENT_MODE_REGEX.find(modesOut)?.groupValues?.getOrNull(1)
+        val customLine = configsOut.lines().firstOrNull { line ->
+            line.contains("mode=4", ignoreCase = true) || line.contains("custom", ignoreCase = true)
+        } ?: configsOut
+        val downscale = DOWNSCALE_VALUE_REGEX.find(customLine)?.groupValues?.getOrNull(1)
+            ?: DOWNSCALE_VALUE_REGEX.find(configsOut)?.groupValues?.getOrNull(1)
+        return GameApiSnapshot(
+            currentMode = currentMode,
+            downscale = downscale,
+            rawModes = modesOut,
+            rawConfigs = configsOut
+        )
     }
 
     fun backupOriginalDisplay(context: Context) {
@@ -364,22 +393,40 @@ object SystemOptimizer {
                 }
             }
 
-            // 2B. Sürüm Duyarlı Oyun Ölçekleme & GameManager (Doğrulamalı)
+            // 2B. Sürüm Duyarlı Oyun Ölçekleme & GameManager (Gerçek Read-Back Doğrulamalı)
+            val normalizedScale = normalizeScale(profile.resolutionScale)
+            val targetScalePct = (normalizedScale * 100f).roundToInt()
             // Android metni birebir karşılaştırır: "0.7" geçerli, "0.70" geçersiz
-            val scaleStr = (((normalizeScale(profile.resolutionScale) * 100).roundToInt()) / 100.0).toString()
-            val useScale = profile.resolutionScale < 0.99f
+            val scaleStr = (targetScalePct / 100.0).toString()
+            val useScale = targetScalePct < 100
+            val prevAppliedScalePct = if (safePkg.isNotEmpty()) {
+                prefs.getInt(KEY_APPLIED_SCALE_PREFIX + safePkg, 100)
+            } else {
+                100
+            }
+            var needsRestartForScale = false
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && safePkg.isNotEmpty()) {
-                // Önceki ölçek/FPS tavanı kalmasın
-                runShizukuExec("cmd game reset $safePkg")
+                val beforeSnapshot = readGameApiSnapshot(safePkg)
+                val beforeScaleFloat = beforeSnapshot.downscale?.toFloatOrNull()
+                val hadActiveDownscale = beforeScaleFloat != null && beforeScaleFloat < 0.99f
 
                 if (!useScale && profile.targetHz == 0) {
+                    runShizukuExec("cmd game set --downscale disable $safePkg")
+                    runShizukuExec("cmd game reset $safePkg")
                     val perfRes = runShizukuExec("cmd game mode performance $safePkg")
+                    if (prevAppliedScalePct < 100 || hadActiveDownscale) {
+                        needsRestartForScale = true
+                    }
+                    prefs.edit().putInt(KEY_APPLIED_SCALE_PREFIX + safePkg, 100).apply()
                     logs.add(
-                        if (perfRes.ok) "Game API (A14+): Performans modu aktif."
+                        if (perfRes.ok) "Game API (A14+): Orijinal çözünürlük, Performans modu aktif."
                         else "Game API (A14+): Oyun/sistem reddetti (${perfRes.output.take(70)})."
                     )
                 } else {
+                    // Önceki kalıntı ayarları temizle
+                    runShizukuExec("cmd game reset $safePkg")
+
                     val setCmd = buildString {
                         append("cmd game set")
                         if (useScale) append(" --downscale $scaleStr")
@@ -388,13 +435,41 @@ object SystemOptimizer {
                     }
                     val setRes = runShizukuExec(setCmd)
                     if (setRes.ok) {
-                        // "set" ayarı özel moda yazar; oyunun o moda alınması gerekir
                         val modeRes = runShizukuExec("cmd game mode custom $safePkg")
-                        if (!modeRes.ok) logs.add("Game API: Özel mod açılamadı (${modeRes.output.take(70)}).")
+                        val afterSnapshot = readGameApiSnapshot(safePkg)
+                        val isCustomMode = afterSnapshot.currentMode.equals("custom", ignoreCase = true)
+                        val afterScaleFloat = afterSnapshot.downscale?.toFloatOrNull()
+                        val scaleVerified = !useScale ||
+                            (afterScaleFloat != null && abs(afterScaleFloat - normalizedScale) < 0.01f) ||
+                            afterSnapshot.rawConfigs.contains(scaleStr)
+
                         val parts = mutableListOf<String>()
-                        if (useScale) parts.add("%${(profile.resolutionScale * 100).roundToInt()} ölçek")
+                        if (useScale) parts.add("%$targetScalePct ölçek")
                         if (profile.targetHz > 0) parts.add("${profile.targetHz} FPS tavanı")
-                        logs.add("Game API (A14+): Uygulandı (${parts.joinToString(", ")}).")
+
+                        if (isCustomMode && scaleVerified) {
+                            val wasAlreadySameCustom = beforeSnapshot.currentMode.equals("custom", ignoreCase = true) &&
+                                beforeScaleFloat != null &&
+                                abs(beforeScaleFloat - normalizedScale) < 0.01f &&
+                                prevAppliedScalePct == targetScalePct
+
+                            if (useScale && !wasAlreadySameCustom) {
+                                needsRestartForScale = true
+                            }
+                            prefs.edit().putInt(KEY_APPLIED_SCALE_PREFIX + safePkg, targetScalePct).apply()
+                            logs.add("Game API (A14+): Doğrulandı (${parts.joinToString(", ")}, mod: custom).")
+                        } else {
+                            if (useScale && prevAppliedScalePct != targetScalePct) {
+                                needsRestartForScale = true
+                            }
+                            val modeInfo = afterSnapshot.currentMode ?: "okunamadı"
+                            val scaleInfo = afterSnapshot.downscale ?: "yok"
+                            val extraErr = if (!modeRes.ok) " [${modeRes.output.take(50)}]" else ""
+                            logs.add(
+                                "Game API (A14+): Komut gitti ama doğrulanamadı (mod: $modeInfo, ölçek: $scaleInfo)$extraErr." +
+                                    if (isSamsungDevice()) " Samsung Game Booster çözünürlük tikini kapatıp deneyin." else ""
+                            )
+                        }
                     } else {
                         val perfRes = runShizukuExec("cmd game mode performance $safePkg")
                         if (perfRes.ok) {
@@ -405,26 +480,46 @@ object SystemOptimizer {
                     }
                 }
             } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU && safePkg.isNotEmpty()) {
-                val overlayVal = buildString {
-                    append("mode=2")
-                    if (useScale) append(",downscaleFactor=$scaleStr")
-                    if (profile.targetHz > 0) append(",fps=${profile.targetHz}")
-                }
-                val r1 = runShizukuExec("device_config put game_overlay $safePkg $overlayVal")
-                val r2 = runShizukuExec("cmd game mode performance $safePkg")
-                if (r1.ok || r2.ok) {
-                    val parts = mutableListOf<String>()
-                    if (useScale) parts.add("%${(profile.resolutionScale * 100).roundToInt()} ölçek")
-                    if (profile.targetHz > 0) parts.add("${profile.targetHz} FPS")
-                    logs.add("Game API (A13): Uygulandı" + (if (parts.isEmpty()) "." else " (${parts.joinToString(", ")})."))
+                if (!useScale && profile.targetHz == 0) {
+                    runShizukuExec("device_config delete game_overlay $safePkg")
+                    val r2 = runShizukuExec("cmd game mode performance $safePkg")
+                    if (prevAppliedScalePct < 100) needsRestartForScale = true
+                    prefs.edit().putInt(KEY_APPLIED_SCALE_PREFIX + safePkg, 100).apply()
+                    logs.add(if (r2.ok) "Game API (A13): Performans modu aktif." else "Game API (A13): Sistem reddetti.")
                 } else {
-                    logs.add("Game API (A13): Sistem reddetti (${r2.output.take(70)}).")
+                    val overlayVal = buildString {
+                        append("mode=2")
+                        if (useScale) append(",downscaleFactor=$scaleStr")
+                        if (profile.targetHz > 0) append(",fps=${profile.targetHz}")
+                    }
+                    val r1 = runShizukuExec("device_config put game_overlay $safePkg $overlayVal")
+                    val r2 = runShizukuExec("cmd game mode performance $safePkg")
+                    if (r1.ok || r2.ok) {
+                        if (useScale && prevAppliedScalePct != targetScalePct) {
+                            needsRestartForScale = true
+                        }
+                        prefs.edit().putInt(KEY_APPLIED_SCALE_PREFIX + safePkg, targetScalePct).apply()
+                        val parts = mutableListOf<String>()
+                        if (useScale) parts.add("%$targetScalePct ölçek")
+                        if (profile.targetHz > 0) parts.add("${profile.targetHz} FPS")
+                        logs.add("Game API (A13): Uygulandı" + (if (parts.isEmpty()) "." else " (${parts.joinToString(", ")})."))
+                    } else {
+                        logs.add("Game API (A13): Sistem reddetti (${r2.output.take(70)}).")
+                    }
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && safePkg.isNotEmpty()) {
                 val r1 = runShizukuExec("cmd game mode performance $safePkg")
-                val r2 = if (useScale) runShizukuExec("cmd game downscale $scaleStr $safePkg") else CmdResult(0, "")
+                val r2 = if (useScale) {
+                    runShizukuExec("cmd game downscale $scaleStr $safePkg")
+                } else {
+                    runShizukuExec("cmd game downscale disable $safePkg")
+                }
                 if (r1.ok || r2.ok) {
-                    logs.add("Game API (A12): Performans modu" + (if (useScale && r2.ok) " ve %${(profile.resolutionScale * 100).roundToInt()} ölçek" else "") + " aktif.")
+                    if (prevAppliedScalePct != targetScalePct) {
+                        needsRestartForScale = true
+                    }
+                    prefs.edit().putInt(KEY_APPLIED_SCALE_PREFIX + safePkg, targetScalePct).apply()
+                    logs.add("Game API (A12): Performans modu" + (if (useScale && r2.ok) " ve %$targetScalePct ölçek" else "") + " aktif.")
                 } else {
                     logs.add("Game API (A12): Sistem reddetti.")
                 }
@@ -432,7 +527,7 @@ object SystemOptimizer {
                 val origW = prefs.getInt(KEY_ORIG_WIDTH, 1080)
                 val origH = prefs.getInt(KEY_ORIG_HEIGHT, 2400)
                 val origDensity = prefs.getInt(KEY_ORIG_DENSITY, 0)
-                val targetW = ((origW * profile.resolutionScale).roundToInt() / 8) * 8
+                val targetW = ((origW * normalizedScale).roundToInt() / 8) * 8
                 val targetH = (((targetW.toFloat() * origH / origW).roundToInt()) / 2) * 2
                 if (targetW >= 480 && targetH >= 800) {
                     val wmRes = runShizukuExec("wm size ${targetW}x${targetH}")
@@ -551,6 +646,18 @@ object SystemOptimizer {
                     )
                 }
             }
+
+            // 2G. Kontrollü Yeniden Başlatma (Ölçek değiştiyse soğuk başlatma zorunlu)
+            if (needsRestartForScale && safePkg.isNotEmpty()) {
+                val pidOut = runShizukuCommand("pidof $safePkg", timeoutMs = 1500L)
+                if (pidOut.isNotBlank()) {
+                    val stopRes = runShizukuExec("am force-stop $safePkg", timeoutMs = 2500L)
+                    if (stopRes.ok) {
+                        delay(350L)
+                        logs.add("Yeniden Başlatma: Yeni ölçeğin işlemesi için oyun sıfırdan başlatılıyor.")
+                    }
+                }
+            }
         } else {
             logs.add("Mod: Standart Mod aktif (Donanım ölçekleme/RAM/GOS için Shizuku bağlayın).")
         }
@@ -597,7 +704,11 @@ object SystemOptimizer {
         if (lastPkg.isNotEmpty() && SAFE_PKG_REGEX.matches(lastPkg)) {
             val commands = when {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
-                    listOf("cmd game reset $lastPkg", "cmd game mode standard $lastPkg")
+                    listOf(
+                        "cmd game set --downscale disable $lastPkg",
+                        "cmd game reset $lastPkg",
+                        "cmd game mode standard $lastPkg"
+                    )
                 Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU ->
                     listOf("device_config delete game_overlay $lastPkg", "cmd game mode standard $lastPkg")
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
@@ -605,7 +716,12 @@ object SystemOptimizer {
                 else -> emptyList()
             }
             val results = commands.map { runShizukuExec(it, timeout) }
-            if (results.any { it.ok }) prefs.edit().remove(KEY_LAST_GAME_PKG).apply()
+            if (results.any { it.ok }) {
+                prefs.edit()
+                    .remove(KEY_LAST_GAME_PKG)
+                    .remove(KEY_APPLIED_SCALE_PREFIX + lastPkg)
+                    .apply()
+            }
         }
 
         if (prefs.getBoolean(KEY_USED_WM_SIZE, false)) {
