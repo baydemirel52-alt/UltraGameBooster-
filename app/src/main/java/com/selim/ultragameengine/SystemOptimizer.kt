@@ -365,12 +365,13 @@ object SystemOptimizer {
             }
 
             // 2B. Sürüm Duyarlı Oyun Ölçekleme & GameManager (Doğrulamalı)
-            val scaleStr = String.format(Locale.US, "%.2f", profile.resolutionScale.coerceIn(0.60f, 1.0f))
+            // Android metni birebir karşılaştırır: "0.7" geçerli, "0.70" geçersiz
+            val scaleStr = (((normalizeScale(profile.resolutionScale) * 100).roundToInt()) / 100.0).toString()
             val useScale = profile.resolutionScale < 0.99f
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && safePkg.isNotEmpty()) {
-                // "Dokunma" seçiliyse önceki FPS tavanı kalmasın
-                if (profile.targetHz == 0) runShizukuExec("cmd game reset $safePkg")
+                // Önceki ölçek/FPS tavanı kalmasın
+                runShizukuExec("cmd game reset $safePkg")
 
                 if (!useScale && profile.targetHz == 0) {
                     val perfRes = runShizukuExec("cmd game mode performance $safePkg")
@@ -387,6 +388,9 @@ object SystemOptimizer {
                     }
                     val setRes = runShizukuExec(setCmd)
                     if (setRes.ok) {
+                        // "set" ayarı özel moda yazar; oyunun o moda alınması gerekir
+                        val modeRes = runShizukuExec("cmd game mode custom $safePkg")
+                        if (!modeRes.ok) logs.add("Game API: Özel mod açılamadı (${modeRes.output.take(70)}).")
                         val parts = mutableListOf<String>()
                         if (useScale) parts.add("%${(profile.resolutionScale * 100).roundToInt()} ölçek")
                         if (profile.targetHz > 0) parts.add("${profile.targetHz} FPS tavanı")
@@ -394,7 +398,7 @@ object SystemOptimizer {
                     } else {
                         val perfRes = runShizukuExec("cmd game mode performance $safePkg")
                         if (perfRes.ok) {
-                            logs.add("Game API (A14+): Performans modu aktif (Özel ölçekleme desteklenmedi).")
+                            logs.add("Game API (A14+): Performans modu aktif (Özel ölçekleme reddedildi: ${setRes.output.take(70)}).")
                         } else {
                             logs.add("Game API (A14+): Oyun/sistem reddetti (${setRes.output.take(70)}).")
                         }
@@ -923,6 +927,12 @@ object SystemOptimizer {
         return results.sortedWith(compareByDescending<GameAppInfo> { it.isDetectedGame }.thenBy { it.name.lowercase(Locale.getDefault()) })
     }
 
+    // Android yalnızca belirli ölçekleri kabul eder: 0.7 - 0.9 (0.05 adım) veya kapalı
+    fun normalizeScale(scale: Float): Float {
+        val pct = (scale * 100f).roundToInt()
+        return if (pct >= 98) 1.0f else ((pct / 5) * 5).coerceIn(70, 90) / 100f
+    }
+
     // --- PROFİL KAYIT / YÜKLEME ---
     fun saveProfile(context: Context, profile: GameProfile) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -946,7 +956,7 @@ object SystemOptimizer {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return GameProfile(
             packageName = packageName,
-            resolutionScale = prefs.getFloat("${packageName}_scale", 1.0f),
+            resolutionScale = normalizeScale(prefs.getFloat("${packageName}_scale", 1.0f)),
             targetHz = prefs.getInt("${packageName}_hz", 0),
             enableDnd = prefs.getBoolean("${packageName}_dnd", true),
             lowLatencyWifi = prefs.getBoolean("${packageName}_wifi", true),

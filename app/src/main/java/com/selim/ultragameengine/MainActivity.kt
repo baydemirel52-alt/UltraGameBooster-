@@ -38,7 +38,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -652,13 +651,18 @@ class MainActivity : ComponentActivity() {
                                 color = labelColor,
                                 fontSize = 12.sp
                             )
-                            Slider(
-                                value = resolutionScale,
-                                onValueChange = { resolutionScale = it },
-                                valueRange = 0.70f..1.0f,
-                                steps = 5,
-                                enabled = shizukuReady
-                            )
+                            listOf(100, 90, 85, 80, 75, 70).chunked(3).forEach { row ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    row.forEach { pct ->
+                                        FilterChip(
+                                            selected = shizukuReady && scalePercent == pct,
+                                            enabled = shizukuReady,
+                                            onClick = { resolutionScale = pct / 100f },
+                                            label = { Text(if (pct == 100) "Orijinal" else "%$pct", fontSize = 12.sp) }
+                                        )
+                                    }
+                                }
+                            }
 
                             Text("Ekran Hz & FPS Tavanı (Dokunma = telefonun ayarı):", color = labelColor, fontSize = 12.sp)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
