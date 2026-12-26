@@ -18,6 +18,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -53,8 +54,16 @@ class GameOverlayService : Service() {
         const val EXTRA_ENABLE_CROSSHAIR = "extra_enable_crosshair"
         const val EXTRA_CROSSHAIR_STYLE = "extra_crosshair_style"
 
-        // Oyun bu kadar ölçümde üst üste kapalı görünürse ayarlar geri alınır (~10 sn)
+        // Oyun bu kadar ölçümde üst üste kapalı görünürse ayarlar geri alınır
+        // (süreç kontrolü her 3 sn → ~9 sn, ekran kontrolü her 15 sn → ~45 sn)
         private const val CLOSED_POLLS_BEFORE_RESET = 3
+
+        // Pahalı dumpsys ekran kontrolü her 5 tick'te bir (≈15 sn); ucuz pidof kontrolü her tick
+        private const val SCREEN_CHECK_EVERY_TICKS = 5
+
+        // Oyun ilk 2 dk içinde ön plana gelmezse ön plan sorgusu 30 sn'de bir yapılır (asla ayar geri alınmaz)
+        private const val FOREGROUND_FAST_WINDOW_MS = 120_000L
+        private const val SLOW_FOREGROUND_EVERY_TICKS = 10
     }
 
     private var windowManager: WindowManager? = null
@@ -319,8 +328,11 @@ class GameOverlayService : Service() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
             var tick = 0
+            val startMs = SystemClock.elapsedRealtime()
             var gameSeenInForeground = false
-            var closedStreak = 0
+            // Süreç (pidof) ve ekran (dumpsys) için ayrı sayaçlar: ikisi de art arda kapalı görünmeli
+            var processClosedStreak = 0
+            var screenClosedStreak = 0
             // Bir sinyale ancak oyun açıkken çalıştığını gördükten sonra güven
             var trustProcess = false
             var trustScreen = false
@@ -328,16 +340,16 @@ class GameOverlayService : Service() {
             while (isActive) {
                 val shizukuOn = SystemOptimizer.isShizukuReady()
 
-                // Ping + Jitter her 6 saniyede bir ölçülür (oyuna sıfır yük)
+                // Ping + Jitter çift tick'te, CPU sıcaklığı tek tick'te (her biri 6 sn'de bir):
+                // ikisi aynı anda çalışıp oyuna yük bindirmesin
                 if (tick % 2 == 0) {
                     updatePingStats()
                 }
 
-                // Hafif CPU sıcaklığı okuması (SurfaceFlinger FPS taraması kaldırıldı)
-                lastCpuC = if (shizukuOn) {
-                    withContext(Dispatchers.IO) { SystemOptimizer.getCpuTemperature() }
-                } else {
-                    -1f
+                if (!shizukuOn) {
+                    lastCpuC = -1f
+                } else if (tick == 0 || tick % 2 == 1) {
+                    lastCpuC = withContext(Dispatchers.IO) { SystemOptimizer.getCpuTemperature() }
                 }
 
                 // Standart canlı telemetri: Pil sıcaklığı, RAM, Termal yük
@@ -350,26 +362,38 @@ class GameOverlayService : Service() {
                 // Oyun KAPANINCA otomatik sıfırlama (başka uygulamaya kısa geçişte sıfırlamaz)
                 if (autoRestoreOnExit && shizukuOn && targetPkg.isNotEmpty()) {
                     if (!gameSeenInForeground) {
-                        val fgPkg = withContext(Dispatchers.IO) { SystemOptimizer.getForegroundPackage() }
-                        gameSeenInForeground = fgPkg == targetPkg
-                    }
-                    if (gameSeenInForeground) {
-                        val state = withContext(Dispatchers.IO) { SystemOptimizer.getGameState(targetPkg) }
-                        if (state != null) {
-                            if (state.processAlive) trustProcess = true
-                            if (state.hasScreen) trustScreen = true
-                            val closed = (trustProcess && !state.processAlive) ||
-                                (trustScreen && !state.hasScreen)
-                            closedStreak = if (closed) closedStreak + 1 else 0
+                        // Oyun açılana kadar ön planı sorgula; 2 dk geçtiyse seyrelt (dumpsys pahalı)
+                        val waitedMs = SystemClock.elapsedRealtime() - startMs
+                        if (waitedMs < FOREGROUND_FAST_WINDOW_MS || tick % SLOW_FOREGROUND_EVERY_TICKS == 0) {
+                            val fgPkg = withContext(Dispatchers.IO) { SystemOptimizer.getForegroundPackage() }
+                            gameSeenInForeground = fgPkg == targetPkg
+                        }
+                    } else {
+                        // 1) Ucuz kontrol (her tick): oyun süreci hâlâ yaşıyor mu? (sadece pidof)
+                        val alive = withContext(Dispatchers.IO) { SystemOptimizer.isGameProcessAlive(targetPkg) }
+                        if (alive != null) {
+                            if (alive) trustProcess = true
+                            processClosedStreak = if (trustProcess && !alive) processClosedStreak + 1 else 0
+                        }
 
-                            if (closedStreak >= CLOSED_POLLS_BEFORE_RESET) {
-                                val result = withContext(Dispatchers.IO) {
-                                    SystemOptimizer.restoreOriginalSystemSettingsSync(this@GameOverlayService)
-                                }
-                                Toast.makeText(applicationContext, "Oyun kapandı. $result", Toast.LENGTH_LONG).show()
-                                stopSelf()
-                                break
+                        // 2) Pahalı kontrol (dumpsys, ~15 sn'de bir): açık oyun ekranı kaldı mı?
+                        if (tick % SCREEN_CHECK_EVERY_TICKS == 0) {
+                            val state = withContext(Dispatchers.IO) { SystemOptimizer.getGameState(targetPkg) }
+                            if (state != null) {
+                                if (state.hasScreen) trustScreen = true
+                                screenClosedStreak = if (trustScreen && !state.hasScreen) screenClosedStreak + 1 else 0
                             }
+                        }
+
+                        if (processClosedStreak >= CLOSED_POLLS_BEFORE_RESET ||
+                            screenClosedStreak >= CLOSED_POLLS_BEFORE_RESET
+                        ) {
+                            val result = withContext(Dispatchers.IO) {
+                                SystemOptimizer.restoreOriginalSystemSettingsSync(this@GameOverlayService)
+                            }
+                            Toast.makeText(applicationContext, "Oyun kapandı. $result", Toast.LENGTH_LONG).show()
+                            stopSelf()
+                            break
                         }
                     }
                 }

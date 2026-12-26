@@ -1105,6 +1105,20 @@ object SystemOptimizer {
     }
 
     /**
+     * Oyun süreci yaşıyor mu? Sadece pidof çalıştırır: getGameState'teki dumpsys'ten çok daha ucuzdur.
+     * Okunamazsa null döner.
+     */
+    fun isGameProcessAlive(packageName: String): Boolean? {
+        if (!isShizukuReady() || !SAFE_PKG_REGEX.matches(packageName)) return null
+        val res = runShizukuExec("pidof $packageName; echo END", timeoutMs = 1500L)
+        if (res.timedOut) return null
+        val lines = res.output.lines().map { it.trim() }
+        if ("END" !in lines) return null
+        // pidof sadece sayılardan oluşan PID listesi basar; hata metni (ör. "not found") PID sayılmaz
+        return lines.any { it.isNotEmpty() && it[0].isDigit() }
+    }
+
+    /**
      * Samsung One UI & Android 11-16 uyumlu ön plan paket tespiti (sadece otomatik çıkış açıkken çağrılır).
      */
     fun getForegroundPackage(): String? {
